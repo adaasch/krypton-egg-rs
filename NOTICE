@@ -1,0 +1,35 @@
+krypton-egg-rs
+=============
+
+This repository is an unofficial, fan-made Rust reimplementation of the
+1994 DOS game Krypton Egg (C2V).
+
+The Rust source code written for this project is licensed under the GNU
+General Public License, version 3 or (at your option) any later version
+(GPL-3.0-or-later). See LICENSE for the license text. The GPL applies only to
+the Rust source code written for this project. It does not apply to the
+original game Krypton Egg, nor to its title, artwork, sprites, screens,
+palettes, music, sound effects, level data, narrative text, or any other
+original game content.
+
+Krypton Egg and all original game content remain the property of their
+respective copyright holders. This project is not affiliated with, sponsored
+by, or endorsed by C2V or the original authors.
+
+The in-game INFO pages retain the original game's informational text for
+fidelity; that text remains the property of its respective copyright holders
+and is not covered by the GPL source-code license.
+
+No original game files or assets are included in this repository. The program
+requires a user-supplied KE.RSC file from a legally obtained copy of the
+original game. The software is provided "as is", without warranty of any kind;
+see LICENSE for the GPL source-code license terms.
+
+Third-party components
+----------------------
+
+native/miniaudio.h is the single-header miniaudio audio library by David Reid
+(mackron), https://github.com/mackron/miniaudio. It is dedicated to the public
+domain (Unlicense) or alternatively licensed under MIT-0; the full license
+statement is included in the header file. It is vendored unmodified and used
+solely for cross-platform audio device output.

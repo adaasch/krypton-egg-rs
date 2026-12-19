@@ -1,0 +1,229 @@
+//! Audio playback using the vendored, cross-platform miniaudio C library.
+//!
+//! The original DIG tracks are 8-bit unsigned mono PCM at 11025 Hz.  This
+//! module mixes the current music track and all active one-shot SFX voices in
+//! a native audio callback.  There is no external SDL/SDL2 runtime dependency
+//! on Linux, Windows, or macOS.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex};
+use crate::assets::Assets;
+
+const OUTPUT_RATE: u32 = 11025;
+const MAX_VOICES: usize = 8;
+
+extern "C" {
+    fn ke_audio_start(
+        sample_rate: u32,
+        channels: u32,
+        callback: extern "C" fn(*mut c_void, *mut f32, u32),
+        user: *mut c_void,
+    ) -> *mut c_void;
+    fn ke_audio_stop(handle: *mut c_void);
+}
+
+struct Track {
+    data: Vec<u8>,
+    looped: bool,
+}
+
+struct Voice {
+    sfx_idx: usize,
+    pos: usize,
+}
+
+struct AudioState {
+    tracks: HashMap<String, Track>,
+    current: Option<String>,
+    music_pos: usize,
+    muted: bool,
+    paused: bool,
+    sfx: Vec<Vec<u8>>,
+    voices: Vec<Voice>,
+}
+
+pub struct AudioSys {
+    handle: Option<*mut c_void>,
+    /// Raw `Arc<Mutex<AudioState>>` pointer handed to the C callback. Reclaimed
+    /// in `Drop` after the device has been stopped.
+    callback_state: Option<*mut c_void>,
+    state: Arc<Mutex<AudioState>>,
+}
+
+extern "C" fn audio_callback(user: *mut c_void, output: *mut f32, frame_count: u32) {
+    if user.is_null() || output.is_null() {
+        return;
+    }
+    unsafe {
+        let state_ptr = user as *const Mutex<AudioState>;
+        let Ok(mut st) = (&*state_ptr).lock() else {
+            for i in 0..frame_count as usize {
+                *output.add(i) = 0.0;
+            }
+            return;
+        };
+        let out = std::slice::from_raw_parts_mut(output, frame_count as usize);
+        if st.muted || st.paused {
+            out.fill(0.0);
+            return;
+        }
+
+        let current = st.current.clone();
+        let mut music_pos = st.music_pos;
+
+        let state_ref = &mut *st;
+        let tracks = &state_ref.tracks;
+        let voices = &mut state_ref.voices;
+        let sfx = &state_ref.sfx;
+
+        for sample in out.iter_mut() {
+            let mut delta = 0i32;
+
+            if let Some(name) = current.as_deref() {
+                if let Some(track) = tracks.get(name) {
+                    if !track.data.is_empty() {
+                        if music_pos < track.data.len() {
+                            delta += track.data[music_pos] as i32 - 128;
+                            music_pos += 1;
+                            if music_pos >= track.data.len() && track.looped {
+                                music_pos = 0;
+                            }
+                        } else if track.looped {
+                            music_pos = 1.min(track.data.len());
+                            delta += track.data[0] as i32 - 128;
+                        }
+                    }
+                }
+            }
+
+            let mut vi = 0;
+            while vi < voices.len() {
+                let voice = &voices[vi];
+                let data = &sfx[voice.sfx_idx];
+                if voice.pos < data.len() {
+                    delta += data[voice.pos] as i32 - 128;
+                    voices[vi].pos += 1;
+                    vi += 1;
+                } else {
+                    voices.remove(vi);
+                }
+            }
+
+            *sample = delta.clamp(-128, 127) as f32 / 128.0;
+        }
+        state_ref.music_pos = music_pos;
+    }
+}
+
+impl AudioSys {
+    pub fn new(assets: &Assets) -> Self {
+        let mut tracks = HashMap::new();
+        for (name, pcm, looped) in &assets.music {
+            tracks.insert(name.clone(), Track { data: pcm.clone(), looped: *looped });
+        }
+        let state = Arc::new(Mutex::new(AudioState {
+            tracks,
+            current: None,
+            music_pos: 0,
+            muted: false,
+            paused: false,
+            sfx: assets.sfx.clone(),
+            voices: Vec::new(),
+        }));
+
+        let callback_state = Arc::into_raw(Arc::clone(&state)) as *mut c_void;
+        let handle = unsafe { ke_audio_start(OUTPUT_RATE, 1, audio_callback, callback_state) };
+        if handle.is_null() {
+            // No audio device available: reclaim the callback Arc and run silent.
+            unsafe { let _ = Arc::from_raw(callback_state as *const Mutex<AudioState>); }
+            AudioSys { handle: None, callback_state: None, state }
+        } else {
+            AudioSys { handle: Some(handle), callback_state: Some(callback_state), state }
+        }
+    }
+
+    pub fn play(&mut self, name: &str) {
+        if let Ok(mut st) = self.state.lock() {
+            if st.current.as_deref() == Some(name) {
+                return;
+            }
+            st.current = Some(name.to_string());
+            st.music_pos = 0;
+            st.voices.clear();
+        }
+    }
+
+    /// Play a one-shot SFX by its original 1-based KE_MAIN.DIG track id.
+    pub fn play_sfx(&mut self, id: u16) {
+        if id == 0 { return; }
+        let Ok(mut st) = self.state.lock() else { return; };
+        if st.muted || st.paused { return; }
+        let idx = id as usize - 1;
+        if idx >= st.sfx.len() || st.sfx[idx].is_empty() { return; }
+        if st.voices.len() >= MAX_VOICES { return; }
+        st.voices.push(Voice { sfx_idx: idx, pos: 0 });
+    }
+
+    #[allow(dead_code)]
+    pub fn stop(&mut self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.current = None;
+            st.music_pos = 0;
+            st.voices.clear();
+        }
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        if let Ok(mut st) = self.state.lock() {
+            st.muted = muted;
+            if muted {
+                st.voices.clear();
+            }
+        }
+    }
+
+    pub fn muted(&self) -> bool {
+        self.state.lock().map(|st| st.muted).unwrap_or(false)
+    }
+
+    #[allow(dead_code)]
+    pub fn set_paused(&mut self, paused: bool) {
+        if let Ok(mut st) = self.state.lock() {
+            st.paused = paused;
+        }
+    }
+
+    /// Audio is driven by the native callback; kept for the main loop API.
+    pub fn update(&mut self) {}
+}
+
+impl Drop for AudioSys {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            unsafe { ke_audio_stop(handle); }
+        }
+        if let Some(user) = self.callback_state.take() {
+            unsafe { let _ = Arc::from_raw(user as *const Mutex<AudioState>); }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::Assets;
+
+    #[test]
+    fn audio_initializes_and_shuts_down() {
+        let assets = Assets::test_assets();
+        let mut audio = AudioSys::new(&assets);
+        audio.play("menu");
+        audio.play_sfx(1);
+        audio.set_muted(true);
+        assert!(audio.muted());
+        audio.set_muted(false);
+        audio.update();
+        drop(audio);
+    }
+}

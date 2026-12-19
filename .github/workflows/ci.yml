@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y build-essential libx11-dev libxkbcommon-dev libwayland-dev
+      - name: Check no original game files are tracked
+        shell: bash
+        run: bash scripts/check-forbidden-files.sh
+      - name: Build release
+        run: cargo build --release
+      - name: Run tests with synthetic assets
+        run: cargo test

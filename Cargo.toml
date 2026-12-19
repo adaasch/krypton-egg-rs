@@ -1,0 +1,20 @@
+[package]
+name = "krypton-egg-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-platform unofficial Rust reimplementation of Krypton Egg (1994); requires user-supplied KE.RSC"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+minifb = "0.29.1"
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+libloading = "0.8.9"
+raw-window-handle = "0.6.2"
+
+[profile.release]
+opt-level = 2
+lto = false
+
+[build-dependencies]
+cc = "1.0"

@@ -1,0 +1,96 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: linux
+          - os: windows-latest
+            artifact: windows
+          - os: macos-latest
+            artifact: macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y build-essential libx11-dev libxkbcommon-dev libwayland-dev
+      - name: Check no original game files are tracked
+        shell: bash
+        run: bash scripts/check-forbidden-files.sh
+      - name: Test
+        run: cargo test
+      - name: Build release binary
+        run: cargo build --release
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -eu
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            OS="macos-$(uname -m)"
+          else
+            OS="linux-x86_64"
+          fi
+          NAME="krypton-egg-rs-$OS"
+          mkdir -p "dist/$NAME"
+          cp target/release/krypton-egg-rs "dist/$NAME/"
+          cp README.md LICENSE NOTICE "dist/$NAME/"
+          tar -C dist -czf "dist/$NAME.tar.gz" "$NAME"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "dist/$NAME.tar.gz" > "dist/$NAME.tar.gz.sha256"
+          else
+            shasum -a 256 "dist/$NAME.tar.gz" > "dist/$NAME.tar.gz.sha256"
+          fi
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -eu
+          NAME="krypton-egg-rs-windows-x86_64"
+          mkdir -p "dist/$NAME"
+          cp target/release/krypton-egg-rs.exe "dist/$NAME/"
+          cp README.md LICENSE NOTICE "dist/$NAME/"
+          (cd dist && 7z a "$NAME.zip" "$NAME")
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.artifact }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: List release artifacts
+        run: find dist -maxdepth 1 -type f -printf '%f\n' | sort
+      - name: Upload release artifacts
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          body: |
+            Unofficial Rust reimplementation of Krypton Egg (1994) for Linux, Windows and macOS.
+
+            **This release does not include original game assets.** You must
+            supply your own legally obtained `KE.RSC` file:
+
+                krypton-egg-rs --rsc /path/to/KE.RSC
+
+            The source code is licensed under GPL-3.0-or-later. Original game
+            content remains the property of its respective copyright holders.
