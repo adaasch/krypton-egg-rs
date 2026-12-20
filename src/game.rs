@@ -83,6 +83,10 @@ struct Ball {
     /// Original ball[8] consecutive-brick-hit counter used by FUN_2baf0's
     /// anti-stuck nudge. Reset to 0 when at least two probe points miss.
     hit_count: u8,
+    /// One-frame sprite-selection latch: original FUN_2baf0 chooses the
+    /// transpa sprite from flag bit 2 before clearing that flag at the cutoff,
+    /// then uses the already-chosen sprite for this frame's box and draw.
+    transpa_draw: bool,
 }
 
 struct Pickup {
@@ -612,6 +616,7 @@ impl Game {
             glue_dx: 0.0,
             transpa: false,
             hit_count: 0,
+            transpa_draw: false,
         };
         self.balls.push(ball);
     }
@@ -1340,7 +1345,8 @@ impl Game {
     }
 
     fn ball_sprite_idx(&self, b: &Ball) -> usize {
-        let base = if b.transpa { 13 } else if self.power_active { 7 } else { 1 };
+        let transpa = b.transpa || b.transpa_draw;
+        let base = if transpa { 13 } else if self.power_active { 7 } else { 1 };
         base + b.size
     }
 
@@ -1457,6 +1463,7 @@ impl Game {
                 let press = inp.left_pressed || inp.space_pressed || self.cag_timer > 0;
                 let can_release = !self.racket_spawn_anim;
                 let b = &mut self.balls[bi];
+                b.transpa_draw = false;
                 b.x = self.racket_cx + b.glue_dx;
                 b.y = self.racket_cy;
                 if can_release && press && !released_one {
@@ -1467,6 +1474,9 @@ impl Game {
                 continue;
             }
             let mut b = self.balls[bi].clone();
+            // Capture the sprite choice made from flag bit 2 before the cutoff
+            // clears it; original keeps this frame's already-selected sprite.
+            b.transpa_draw = b.transpa;
             // Original FUN_2baf0 clears the per-ball transparency flag at loop
             // start (before movement) when the racket transpa flag is clear and
             // the ball is already below y=0x980 (152 px).
@@ -2089,6 +2099,7 @@ impl Game {
                     self.balls.push(Ball {
                         x: self.racket_cx, y: self.racket_cy, vx: INIT_VX, vy: INIT_VY,
                         size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+                        transpa_draw: false,
                     });
                 }
             }
@@ -3264,6 +3275,16 @@ impl Game {
     pub fn debug_start_boss(&mut self, assets: &Assets, id: usize) {
         self.start_boss(assets, id);
     }
+
+    #[cfg(test)]
+    pub fn test_boss_id_if_boss(&self) -> Option<usize> {
+        if self.phase == Phase::Boss { Some(self.boss_id) } else { None }
+    }
+
+    #[cfg(test)]
+    pub fn test_level_index(&self) -> usize {
+        self.level_index
+    }
 }
 
 #[cfg(test)]
@@ -3545,7 +3566,7 @@ mod tests {
         g.power_active = true;
         g.balls.push(Ball {
             x: bx + 8.0, y: 82.0, vx: 0.0, vy: -1.25,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
         let inp = GameInput::default();
         for _ in 0..30 { g.update_balls(&assets, &inp); }
@@ -3571,7 +3592,7 @@ mod tests {
         let mk_ball = || Ball {
             x: bx + 8.0, y: by + 8.0 + 2.0,
             vx: 0.0, vy: -1.0 / 16.0,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         };
         let inp = GameInput::default();
         g.balls.push(mk_ball());
@@ -3601,7 +3622,7 @@ mod tests {
         assert!(p.y1 >= 189.0, "paddle collision top should be ~190");
         g.balls.push(Ball {
             x: 140.0, y: p.y1 + 1.0, vx: 0.0, vy: 0.5,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
         // Make sure the ball box actually overlaps the paddle.
         let (_, top, _, bottom) = g.ball_box(&assets, &g.balls[0]);
@@ -3624,7 +3645,7 @@ mod tests {
         let p = g.paddle_rect(&assets);
         g.balls.push(Ball {
             x: 144.0, y: p.y1 - 6.0, vx: 0.0, vy: 0.5,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
         let before_vy = g.balls[0].vy;
         g.update_balls(&assets, &inp);
@@ -3647,7 +3668,7 @@ mod tests {
         let mk_up = || Ball {
             x: bx + 8.0, y: by + 8.0 + 2.0,
             vx: 0.0, vy: -1.0 / 16.0,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         };
 
         // Power Ball destroys an indestructible brick (0x9d) on first hit.
@@ -3693,7 +3714,7 @@ mod tests {
         let cy = (er.y1 + er.y2) * 0.5;
         g.balls.push(Ball {
             x: cx, y: cy, vx: 0.3, vy: 0.2,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
         g.spawn_interval = 999; g.spawn_timer = 999;
         g.update_balls(&assets, &inp);
@@ -3713,7 +3734,7 @@ mod tests {
         let cy = (er.y1 + er.y2) * 0.5;
         g.balls.push(Ball {
             x: cx, y: cy, vx: 0.3, vy: 0.2,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
         g.spawn_interval = 999; g.spawn_timer = 999;
         g.update_balls(&assets, &inp);
@@ -3848,7 +3869,7 @@ mod tests {
         // x=112 with box y still fully inside row 4.
         g.balls.push(Ball {
             x: 108.0, y: 61.0, vx: 1.0, vy: 0.0,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
         let inp = GameInput::default();
         g.update_balls(&assets, &inp);
@@ -3877,7 +3898,7 @@ mod tests {
         // so both axes flip exactly as the original probe aggregation does.
         g.balls.push(Ball {
             x: 108.0, y: 69.0, vx: 1.0, vy: -1.0,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
         let inp = GameInput::default();
         g.update_balls(&assets, &inp);
@@ -4203,7 +4224,7 @@ mod tests {
         g.lives = 2;
         g.balls.push(Ball {
             x: 100.0, y: 50.0, vx: 1.0, vy: 0.0,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
         g.shots.push(Shot { x: 120.0, y: 100.0, vx: 0.0, vy: -5.0, kind: 0 });
         g.spawn_pickup(&assets, 5, 1, 100.0, 60.0);
@@ -4254,7 +4275,7 @@ mod tests {
         g.lives = 3;
         g.balls.push(Ball {
             x: 100.0, y: 50.0, vx: 0.0, vy: 0.0,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
         g.idle_timer_ms = 0.0;
         g.racket_cx = 160.0;
@@ -4385,7 +4406,7 @@ mod tests {
         let mut g = isolated_level(&assets);
         g.balls.push(Ball {
             x: 100.0, y: 100.0, vx: 1.0, vy: 0.0,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
         g.apply_spell(&assets, 10, 1);
         assert_eq!(g.balls[0].vx, 1.25);
@@ -4477,7 +4498,7 @@ mod tests {
         // keep a high ball with vy < 0 so the lower pickup wins the target.
         g.balls.push(Ball {
             x: 160.0, y: 50.0, vx: 0.0, vy: -1.0,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
         g.racket_cx = 160.0;
         g.racket_cy = 188.0;
@@ -4505,7 +4526,7 @@ mod tests {
         g.balls.clear();
         g.balls.push(Ball {
             x: 140.0, y: 100.0, vx: 0.0, vy: 0.0,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
         g.cag_timer = 1;
         g.racket_cx = 160.0;
@@ -4583,7 +4604,7 @@ mod tests {
         g.lives = 2;
         g.balls.push(Ball {
             x: 100.0, y: 50.0, vx: 0.0, vy: 0.0,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
         let mut inp = GameInput::default();
         inp.escape_pressed = true;
@@ -4608,7 +4629,7 @@ mod tests {
         g.breakable = 1;
         g.balls.push(Ball {
             x: 100.0, y: 50.0, vx: 0.0, vy: 0.0,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
         // Space is the glued-ball release key, not a pause key.
         let mut inp = GameInput::default();
@@ -4642,7 +4663,7 @@ mod tests {
         g.cag_timer = 100;
         g.balls.push(Ball {
             x: 40.0, y: 100.0, vx: 0.0, vy: 1.0,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
         // Allowed pickup (Extender) is lower than the ball. With first ball
         // vy >= 0 the original skips the pickup scan and targets the ball.
@@ -4813,11 +4834,11 @@ mod tests {
         // fixed y=90*16=1440 > 100, so ball 2 (x=280, higher on screen) wins.
         g.balls.push(Ball {
             x: 40.0, y: 100.0, vx: 0.0, vy: 0.0,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
         g.balls.push(Ball {
             x: 280.0, y: 90.0, vx: 0.0, vy: 0.0,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
         g.update_racket(&assets, &GameInput::default());
         assert_eq!(g.racket_cx, 168.0,
@@ -4890,15 +4911,24 @@ mod tests {
         g.transpa_timer = 0;
         g.balls.push(Ball {
             x: 100.0, y: 151.5, vx: 0.0, vy: 1.0,
-            size: 0, glued: false, glue_dx: 0.0, transpa: true, hit_count: 0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: true, hit_count: 0, transpa_draw: false,
         });
         let inp = GameInput::default();
         g.update_balls(&assets, &inp);
         assert_eq!(g.balls[0].y, 152.5);
         assert!(g.balls[0].transpa,
             "pre-move y<=152 keeps transpa flag for this frame");
+        assert_eq!(g.ball_sprite_idx(&g.balls[0]), 13);
         g.update_balls(&assets, &inp);
         assert_eq!(g.balls[0].y, 153.5);
         assert!(!g.balls[0].transpa, "pre-move y>152 clears flag before moving");
+        assert!(g.balls[0].transpa_draw,
+            "cutoff frame keeps the already-selected transpa sprite");
+        assert_eq!(g.ball_sprite_idx(&g.balls[0]), 13);
+        g.update_balls(&assets, &inp);
+        assert_eq!(g.balls[0].y, 154.5);
+        assert!(!g.balls[0].transpa_draw);
+        assert_eq!(g.ball_sprite_idx(&g.balls[0]), 1,
+            "next frame uses normal ball sprite");
     }
 }

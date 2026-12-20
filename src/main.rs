@@ -1774,6 +1774,8 @@ mod tests {
         let mut inp = GameInput::default();
         inp.escape_pressed = true;
         let st = g.update(&assets, &inp);
+        assert_eq!(g.test_boss_id_if_boss(), Some(6));
+        assert_eq!(g.test_level_index(), 58);
         assert_eq!(st, GameStatus::GameOver,
             "checkpoint-6 start must be an active boss fight, not normal level 60");
     }
