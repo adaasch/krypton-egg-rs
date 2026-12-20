@@ -80,6 +80,9 @@ struct Ball {
     /// Transpa Ball flag (original ball flag bit 1, bright-green sprites):
     /// passes through enemies until the spell expires / ball reaches bottom.
     transpa: bool,
+    /// Original ball[8] consecutive-brick-hit counter used by FUN_2baf0's
+    /// anti-stuck nudge. Reset to 0 when at least two probe points miss.
+    hit_count: u8,
 }
 
 struct Pickup {
@@ -560,6 +563,7 @@ impl Game {
             glued: true,
             glue_dx: 0.0,
             transpa: false,
+            hit_count: 0,
         };
         self.balls.push(ball);
     }
@@ -1022,21 +1026,24 @@ impl Game {
     }
 
     fn update_weapon(&mut self, _assets: &Assets, inp: &GameInput) {
-        if self.racket_spawn_anim { return; }
-        let (kind, _cooldown, speed, max_shots) = match &self.weapon {
-            Some(w) => (w.kind, w.cooldown, w.speed, w.max_shots),
+        let (kind, cooldown, cooldown_total, speed, max_shots) = match &self.weapon {
+            Some(w) => (w.kind, w.cooldown, w.cooldown_total, w.speed, w.max_shots),
             None => return,
         };
         // Original FUN_2cb00 firing condition uses press-edge events:
         // FUN_1e268(2) right mouse click, FUN_107d4(6) Control key press,
         // joystick button 0x20, or racket flag 0x8 (C.A.G. auto-fire).
         let want_shoot = inp.right_pressed || inp.ctrl_pressed || self.cag_timer > 0;
-        // cooldown decrement
-        if let Some(w) = self.weapon.as_mut() {
-            if w.cooldown > 0 { w.cooldown -= 1; }
-        }
-        let ready = self.weapon.as_ref().map(|w| w.cooldown == 0).unwrap_or(false);
-        if ready && want_shoot && self.shots.len() < max_shots {
+        // Exact FUN_2cb00 timing: while cooldown != 0 it is decremented and
+        // firing is not attempted; once it reaches 0 it stays 0 until a shot
+        // is fired (new cooldown = cooldown_total). This makes the post-fire
+        // gap cooldown_total + 1 frames, and firing becomes ready on the frame
+        // after the last decrement reaches zero.
+        if cooldown != 0 {
+            if let Some(w) = self.weapon.as_mut() {
+                w.cooldown -= 1;
+            }
+        } else if want_shoot && self.shots.len() < max_shots {
             // Original FUN_2d38c receives racket.x/racket.y (queue coords).
             self.shots.push(Shot {
                 x: self.racket_cx, y: self.racket_cy,
@@ -1046,7 +1053,7 @@ impl Game {
             let snd = match kind { 0 => 43, 1 => 44, _ => 42 };
             self.sfx(snd);
             if let Some(w) = self.weapon.as_mut() {
-                w.cooldown = w.cooldown_total;
+                w.cooldown = cooldown_total;
             }
         }
     }
@@ -1057,6 +1064,7 @@ impl Game {
         while i < self.enemies.len() {
             // Original enemy[6] movement/direction timer: decrement; when <1
             // pick a new 0..511 timer and flip vy or vx based on frame bits.
+            let mut horde_drop_at: Option<(f32, f32)> = None;
             if self.enemies[i].move_timer <= 1 {
                 let r = self.rand();
                 let e = &mut self.enemies[i];
@@ -1068,8 +1076,17 @@ impl Game {
                 } else {
                     e.vx = -e.vx;
                 }
+                // FUN_2e350: every time an enemy picks a new direction timer
+                // during a horde attack it drops a knife pickup at its own
+                // current position, before this frame's movement.
+                if self.phase == Phase::Horde {
+                    horde_drop_at = Some((e.x, e.y));
+                }
             } else {
                 self.enemies[i].move_timer -= 1;
+            }
+            if let Some((dx, dy)) = horde_drop_at {
+                self.spawn_pickup(assets, 1, 1, dx, dy);
             }
 
             let e = &mut self.enemies[i];
@@ -1123,6 +1140,37 @@ impl Game {
             left + sp.w as i32 - 2,
             top + sp.h as i32 - 2,
         )
+    }
+
+    /// Original FUN_2c6a0/0x2ca31 bounce-axis selection for a probe point
+    /// inside brick (col, row). Returns 1 to flip vy (point is closer to a
+    /// horizontal face) or 2 to flip vx (point is closer to a vertical face).
+    /// The brick is 16x8, so the y offset is doubled and both axes are
+    /// mirrored around the nearer edge before comparing.
+    fn brick_bounce_axis(px: i32, py: i32, col: i32, row: i32) -> u8 {
+        let x_local = px - (16 + col * 16);
+        let mut dx = x_local & 0xf;
+        if dx > 7 {
+            dx = 15 - dx;
+        }
+        let y_local = py - (24 + row * 8);
+        let mut dy = (y_local & 7) * 2;
+        if dy > 7 {
+            dy = 15 - dy;
+        }
+        if dx < dy { 2 } else { 1 }
+    }
+
+    /// Original FUN_2baf0 anti-stuck nudge after more than 0x14 consecutive
+    /// brick probe hits: x += +/-0x40 (4 px), y += 0x80 (8 px) with 50%
+    /// probability each, in 1/16-px units.
+    fn nudge_stuck_ball(&mut self, b: &mut Ball) {
+        if b.hit_count > 0x14 {
+            let r = self.rand();
+            if (r & 4) == 0 { b.x -= 4.0; } else { b.x += 4.0; }
+            let r = self.rand();
+            if (r & 0x10) != 0 { b.y += 8.0; }
+        }
     }
 
     fn horde_drop(&mut self, assets: &Assets, x: f32, y: f32) {
@@ -1304,125 +1352,134 @@ impl Game {
                 }
             }
 
-            // Recompute the ball box after any paddle bounce.
-            let (left2, top2, right2, bottom2) = self.ball_box(assets, &b);
-
             // Bricks: original ball flag 0x02 (Transpa Ball) skips the whole
-            // brick+enemy collision block ("break nothing more for a while").
-            if !b.transpa && top2 < 24 + 16 * 8 && bottom2 >= 24 && left2 < 304 && right2 >= 16 {
-                let c0 = ((left2 - 16) as f32 / 16.0).floor() as i32;
-                let c1 = ((right2 - 16) as f32 / 16.0).floor() as i32;
-                let r0 = ((top2 - 24) as f32 / 8.0).floor() as i32;
-                let r1 = ((bottom2 - 24) as f32 / 8.0).floor() as i32;
-                let c0 = c0.clamp(0, 17);
-                let c1 = c1.clamp(0, 17);
-                let r0 = r0.clamp(0, 15);
-                let r1 = r1.clamp(0, 15);
+            // brick+enemy collision block. Otherwise FUN_2baf0 probes the
+            // leading-edge corners of the ball sprite box (three corners,
+            // dropping the trailing corner opposite the velocity) against
+            // FUN_2c6a0. The original never snaps the ball out of a brick:
+            // flipping the velocity changes which edge is probed next frame.
+            let mut skip_rest = false;
+            if !b.transpa {
+                let mut pts: [(i32, i32, bool); 4] = [
+                    (left, top, false),      // 0: top-left
+                    (right, top, false),     // 1: top-right
+                    (right, bottom, false),  // 2: bottom-right
+                    (left, bottom, false),   // 3: bottom-left
+                ];
+                if b.vy < 0.0 {
+                    pts[0].2 = true;
+                    pts[1].2 = true;
+                } else {
+                    pts[2].2 = true;
+                    pts[3].2 = true;
+                }
+                if b.vx < 0.0 {
+                    pts[0].2 = true;
+                    pts[3].2 = true;
+                } else if b.vx > 0.0 {
+                    pts[1].2 = true;
+                    pts[2].2 = true;
+                }
 
-                let mut overlaps: Vec<(usize, f32, f32)> = Vec::new();
-                for row in r0..=r1 {
-                    for col in c0..=c1 {
+                let mut last_col = -1i32;
+                let mut last_row = -1i32;
+                let mut results = [0u8; 4];
+                let mut zero_count = 0usize;
+                let mut nonzero_count = 0usize;
+
+                for i in 0..4usize {
+                    if !pts[i].2 {
+                        results[i] = 0;
+                        continue;
+                    }
+                    let (px, py) = (pts[i].0, pts[i].1);
+                    // FUN_2c6a0 only considers points strictly inside the
+                    // 16-row brick field (x 16..303, y 24..151).
+                    if !(px > 15 && px < 304 && py > 23 && py < 152) {
+                        results[i] = 0;
+                        zero_count += 1;
+                        continue;
+                    }
+                    let col = (px - 16) >> 4;
+                    let row = (py - 24) >> 3;
+                    let res: u8;
+                    if col == last_col && row == last_row {
+                        // FUN_2c6a0 caches the last brick cell so a second
+                        // probe point in the same brick does not hit it again,
+                        // but still contributes its bounce normal.
+                        res = Self::brick_bounce_axis(px, py, col, row);
+                    } else {
                         let idx = row as usize * 18 + col as usize;
-                        if self.cells[idx].btype == 0 { continue; }
-                        let bx1 = 16.0 + col as f32 * 16.0;
-                        let by1 = 24.0 + row as f32 * 8.0;
-                        if (right2 as f32) > bx1 && (left2 as f32) < bx1 + 16.0 &&
-                           (bottom2 as f32) > by1 && (top2 as f32) < by1 + 8.0 {
-                            overlaps.push((idx, bx1, by1));
+                        let bt = self.cells[idx].btype;
+                        if bt == 0 {
+                            results[i] = 0;
+                            zero_count += 1;
+                            continue;
                         }
+                        if bt == 0xf8 || bt == 0xf9 {
+                            self.teleport_ball(&mut b, idx);
+                            b.hit_count = b.hit_count.wrapping_add(1);
+                            self.nudge_stuck_ball(&mut b);
+                            // FUN_2c6a0 returns 3; FUN_2baf0 jumps straight to
+                            // the queue/draw stage (no bounce, no enemy check).
+                            skip_rest = true;
+                            break;
+                        }
+                        let high = (0x91..=0xff).contains(&bt);
+                        if high && self.power_active {
+                            // Lead ball destroys high bricks directly through
+                            // FUN_32840 and keeps flying; no brick sound.
+                            self.destroy_brick_force(assets, idx);
+                        } else {
+                            self.random_brick_sound(bt);
+                            self.hit_brick(assets, idx, self.power_active);
+                        }
+                        let kind = if (1..=0x90).contains(&bt) || (0xfa..=0xff).contains(&bt) {
+                            EffectKind::BrickSpark
+                        } else {
+                            EffectKind::WallSpark
+                        };
+                        // FUN_2c6a0 places the spark at the probe point.
+                        self.spawn_effect(kind, px as f32, py as f32, 0.0, 0.0);
+                        last_col = col;
+                        last_row = row;
+                        res = Self::brick_bounce_axis(px, py, col, row);
+                    }
+                    results[i] = res;
+                    if res == 0 {
+                        zero_count += 1;
+                    } else {
+                        b.hit_count = b.hit_count.wrapping_add(1);
+                        self.nudge_stuck_ball(&mut b);
+                        nonzero_count += 1;
                     }
                 }
 
-                if !overlaps.is_empty() {
-                    if self.power_active {
-                        // Original FUN_2c6a0: when racket byte1 flag 0x10
-                        // (Power Ball) is active, the entire post-collision
-                        // bounce block is skipped. The ball keeps its velocity
-                        // and cuts straight through bricks while destroying or
-                        // degrading every brick it overlaps this frame.
-                        // Teleporter cells still take precedence and abort the
-                        // brick pass for this frame (original result 3 branch).
-                        let teleport_idx = overlaps.iter().find_map(|&(idx, _, _)| {
-                            let bt = self.cells[idx].btype;
-                            if bt == 0xf8 || bt == 0xf9 { Some(idx) } else { None }
-                        });
-                        if let Some(idx) = teleport_idx {
-                            self.teleport_ball(&mut b, idx);
-                        } else {
-                            for (idx, bx1, by1) in overlaps {
-                                let btype = self.cells[idx].btype;
-                                if btype == 0 { continue; }
-                                let high_range = (0x91..=0xff).contains(&btype);
-                                // High bricks destroyed by the lead ball use the
-                                // direct FUN_32840 path without a KEMETA sound.
-                                if !high_range {
-                                    self.random_brick_sound(btype);
-                                }
-                                self.hit_brick(assets, idx, true);
-                                let is_breakable = (1..=0x90).contains(&btype);
-                                let kind = if high_range {
-                                    EffectKind::WallSpark
-                                } else if is_breakable {
-                                    EffectKind::BrickSpark
-                                } else {
-                                    EffectKind::WallSpark
-                                };
-                                self.spawn_effect(kind, bx1 + 8.0, by1 + 4.0, 0.0, 0.0);
-                            }
-                        }
-                    } else {
-                        // Normal ball: select the brick with the smallest
-                        // overlap extent (closest face), hit once, bounce and
-                        // snap outside the brick.
-                        let mut hit: Option<(usize, f32, f32, f32, f32)> = None;
-                        for (idx, bx1, by1) in overlaps {
-                            let ox = (right2 as f32).min(bx1 + 16.0) - (left2 as f32).max(bx1);
-                            let oy = (bottom2 as f32).min(by1 + 8.0) - (top2 as f32).max(by1);
-                            if hit.is_none() || ox.min(oy) < hit.as_ref().unwrap().3.min(hit.as_ref().unwrap().4) {
-                                hit = Some((idx, bx1, by1, ox, oy));
-                            }
-                        }
-                        if let Some((idx, bx1, by1, ox, oy)) = hit {
-                            let btype = self.cells[idx].btype;
-                            if btype == 0xf8 || btype == 0xf9 {
-                                self.teleport_ball(&mut b, idx);
-                            } else {
-                                let bounce_x = ox < oy;
-                                self.random_brick_sound(btype);
-                                let _destroyed = self.hit_brick(assets, idx, false);
-                                let is_breakable = (1..=0x90).contains(&btype) || (0xfa..=0xff).contains(&btype);
-                                let kind = if is_breakable { EffectKind::BrickSpark } else { EffectKind::WallSpark };
-                                self.spawn_effect(kind, bx1 + 8.0, by1 + 4.0, 0.0, 0.0);
-                                // Snap the exact ball box outside the brick so the same
-                                // cell cannot be hit again while overlapping.
-                                let (l3, t3, r3, btm3) = self.ball_box(assets, &b);
-                                if bounce_x {
-                                    b.vx = -b.vx;
-                                    if b.vx > 0.0 {
-                                        b.x += (bx1 + 16.0) - l3 as f32;
-                                    } else {
-                                        b.x -= (r3 as f32) - bx1;
-                                    }
-                                } else {
-                                    b.vy = -b.vy;
-                                    if b.vy > 0.0 {
-                                        b.y += (by1 + 8.0) - t3 as f32;
-                                    } else {
-                                        b.y -= (btm3 as f32) - by1;
-                                    }
-                                }
-                            }
+                if zero_count >= 2 {
+                    b.hit_count = 0;
+                }
+                if !self.power_active && !skip_rest {
+                    let mut flip_vx = false;
+                    let mut flip_vy = false;
+                    for &r in &results {
+                        match r {
+                            1 => flip_vy = true,
+                            2 => flip_vx = true,
+                            3 if nonzero_count == 1 => flip_vx = true,
+                            _ => {}
                         }
                     }
+                    if flip_vx { b.vx = -b.vx; }
+                    if flip_vy { b.vy = -b.vy; }
                 }
             }
 
-            // Enemies: Transpa Ball passes straight through them.
-            if !b.transpa {
-                let (l4, t4, r4, btm4) = self.ball_box(assets, &b);
+            // Enemies: Transpa Ball passes straight through them, and the
+            // teleporter early-out also skips this block for the frame.
+            if !b.transpa && !skip_rest {
                 let br = Rect {
-                    x1: l4 as f32, y1: t4 as f32,
-                    x2: r4 as f32, y2: btm4 as f32,
+                    x1: left as f32, y1: top as f32,
+                    x2: right as f32, y2: bottom as f32,
                 };
                 let mut ei = 0;
                 while ei < self.enemies.len() {
@@ -1493,7 +1550,8 @@ impl Game {
         if (0xfa..=0xff).contains(&btype) {
             let hp = flags >> 2;
             if hp <= 1 {
-                self.add_score(3);
+                // FUN_2c6a0 temporary-brick branch awards 2 << score_exp.
+                self.add_score(2);
                 let delay = [350, 350, 420, 490, 560, 630][(btype - 0xfa) as usize];
                 self.temp_respawns.push(TempRespawn { cell: idx, btype, timer: delay });
                 // Original FUN_32840 only clears the tile type byte; the low
@@ -1577,60 +1635,75 @@ impl Game {
                 self.shots.remove(si);
                 continue;
             }
-            let power = s.kind == 2;
+            let heavy = s.kind == 2;
             let mut consumed = false;
-            // bricks
-            let c0 = ((r.x1 - 16.0) / 16.0).floor().max(0.0) as i32;
-            let c1 = ((r.x2 - 16.0) / 16.0).floor().min(17.0) as i32;
-            let r0 = ((r.y1 - 24.0) / 8.0).floor().max(0.0) as i32;
-            let r1 = ((r.y2 - 24.0) / 8.0).floor().min(15.0) as i32;
-            for row in r0..=r1 {
-                for col in c0..=c1 {
-                    let idx = row as usize * 18 + col as usize;
-                    if self.cells[idx].btype == 0 { continue; }
-                    let bt = self.cells[idx].btype;
-                    if bt == 0xf8 || bt == 0xf9 { continue; }
-                    let bx1 = 16.0 + col as f32 * 16.0;
-                    let by1 = 24.0 + row as f32 * 8.0;
-                    if r.x1 < bx1 + 16.0 && r.x2 > bx1 && r.y1 < by1 + 8.0 && r.y2 > by1 {
+            // Enemies first, matching FUN_2cb00: full shot sprite rect
+            // (FUN_21308) against the enemy shrunk hitbox (FUN_21354).
+            let mut ei = 0;
+            while ei < self.enemies.len() {
+                let er = self.enemy_hit_rect(assets, ei);
+                if Self::rects_overlap(&r, &er) {
+                    let (ebx, eby) = self.enemy_center(ei);
+                    let dmg = match s.kind { 0 => 1, 1 => 4, _ => 100 };
+                    let killed = self.damage_enemy(ei, dmg, assets);
+                    if !killed {
+                        self.spawn_effect(EffectKind::WallSpark, ebx, eby, 0.0, 0.0);
+                    }
+                    if heavy {
+                        // Heavy shot pierces enemies; if killed the index
+                        // now points to the next enemy, else advance.
+                        if !killed { ei += 1; }
+                        continue;
+                    }
+                    consumed = true;
+                    break;
+                }
+                ei += 1;
+            }
+            // Bricks, only if no enemy consumed the shot. FUN_2cb00 uses
+            // the shot's centre row and scans the brick columns covered by
+            // its x span left-to-right (not the full sprite rectangle).
+            if !consumed {
+                let cy = ((r.y1 + r.y2) * 0.5) as i32;
+                if cy > 0x17 && cy < 0x99 && r.x2 > 0xf as f32 && r.x1 < 0x131 as f32 {
+                    let row = (((cy - 24) >> 3).clamp(0, 15)) as usize;
+                    let c0 = (((r.x1 - 16.0) as i32) >> 4).clamp(0, 17);
+                    let c1 = (((r.x2 - 16.0) as i32) >> 4).clamp(0, 17);
+                    for col in c0..=c1 {
+                        let idx = row * 18 + col as usize;
+                        let bt = self.cells[idx].btype;
+                        if bt == 0 { continue; }
+                        if bt == 0xf8 || bt == 0xf9 {
+                            // FUN_2cb00 teleports a shot through the paired
+                            // teleporter, shifts it up by 8 px, and stops
+                            // scanning bricks for this frame.
+                            let dest = if bt == 0xf8 { self.tele_b } else { self.tele_a };
+                            if let Some(di) = dest {
+                                let src_x = 16.0 + col as f32 * 16.0;
+                                let src_y = 24.0 + row as f32 * 8.0;
+                                let dst_x = 16.0 + (di % 18) as f32 * 16.0;
+                                let dst_y = 24.0 + (di / 18) as f32 * 8.0;
+                                self.shots[si].x = s.x + (dst_x - src_x);
+                                self.shots[si].y = s.y + (dst_y - src_y) - 8.0;
+                            }
+                            break;
+                        }
+                        let bx1 = 16.0 + col as f32 * 16.0;
+                        let by1 = 24.0 + row as f32 * 8.0;
                         let is_breakable = (1..=0x90).contains(&bt) || (0xfa..=0xff).contains(&bt);
                         let effect_kind = if is_breakable { EffectKind::BrickSpark } else { EffectKind::WallSpark };
                         self.spawn_effect(effect_kind, bx1 + 8.0, by1 + 4.0, 0.0, 0.0);
-                        if power {
-                            // Heavy shot destroys any brick directly and keeps going.
+                        if heavy {
+                            // Heavy shot destroys any brick through FUN_32840
+                            // and keeps flying left-to-right through the row.
                             self.destroy_brick_force(assets, idx);
                             continue;
                         }
+                        self.random_brick_sound(bt);
                         self.hit_brick(assets, idx, false);
                         consumed = true;
                         break;
                     }
-                }
-                if consumed { break; }
-            }
-            if !consumed {
-                // enemies: original shot rect (FUN_21308 full) vs enemy
-                // shrunk hitbox (FUN_21354).
-                let mut ei = 0;
-                while ei < self.enemies.len() {
-                    let er = self.enemy_hit_rect(assets, ei);
-                    if Self::rects_overlap(&r, &er) {
-                        let (ebx, eby) = self.enemy_center(ei);
-                        let dmg = match s.kind { 0 => 1, 1 => 4, _ => 100 };
-                        let killed = self.damage_enemy(ei, dmg, assets);
-                        if !killed {
-                            self.spawn_effect(EffectKind::WallSpark, ebx, eby, 0.0, 0.0);
-                        }
-                        if power {
-                            // Heavy shot pierces enemies; if killed the index
-                            // now points to the next enemy, else advance.
-                            if !killed { ei += 1; }
-                            continue;
-                        }
-                        consumed = true;
-                        break;
-                    }
-                    ei += 1;
                 }
             }
             if consumed {
@@ -1744,7 +1817,7 @@ impl Game {
                     // the racket's queue coordinates, unglued.
                     self.balls.push(Ball {
                         x: self.racket_cx, y: self.racket_cy, vx: INIT_VX, vy: INIT_VY,
-                        size: 0, glued: false, glue_dx: 0.0, transpa: false,
+                        size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
                     });
                 }
             }
@@ -2436,7 +2509,11 @@ impl Game {
         }
         self.draw_balls(canvas, assets);
         self.draw_shots(canvas, assets);
-        if self.phase == Phase::Normal {
+        // Pickups (including the horde's falling knives at (160,32) and the
+        // per-enemy horde drops) are drawn in both normal and horde play.
+        // Original FUN_2d470 appends them to the sprite queue every frame,
+        // independently of DAT_4ae2c.
+        if self.phase == Phase::Normal || self.phase == Phase::Horde {
             self.draw_pickups(canvas, assets);
         }
         self.draw_effects(canvas, assets);
@@ -3052,7 +3129,7 @@ mod tests {
         g.power_active = true;
         g.balls.push(Ball {
             x: bx + 8.0, y: 82.0, vx: 0.0, vy: -1.25,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
         });
         let inp = GameInput::default();
         for _ in 0..30 { g.update_balls(&assets, &inp); }
@@ -3078,7 +3155,7 @@ mod tests {
         let mk_ball = || Ball {
             x: bx + 8.0, y: by + 8.0 + 2.0,
             vx: 0.0, vy: -1.0 / 16.0,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
         };
         let inp = GameInput::default();
         g.balls.push(mk_ball());
@@ -3108,7 +3185,7 @@ mod tests {
         assert!(p.y1 >= 189.0, "paddle collision top should be ~190");
         g.balls.push(Ball {
             x: 140.0, y: p.y1 + 1.0, vx: 0.0, vy: 0.5,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
         });
         // Make sure the ball box actually overlaps the paddle.
         let (_, top, _, bottom) = g.ball_box(&assets, &g.balls[0]);
@@ -3131,7 +3208,7 @@ mod tests {
         let p = g.paddle_rect(&assets);
         g.balls.push(Ball {
             x: 144.0, y: p.y1 - 6.0, vx: 0.0, vy: 0.5,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
         });
         let before_vy = g.balls[0].vy;
         g.update_balls(&assets, &inp);
@@ -3154,7 +3231,7 @@ mod tests {
         let mk_up = || Ball {
             x: bx + 8.0, y: by + 8.0 + 2.0,
             vx: 0.0, vy: -1.0 / 16.0,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
         };
 
         // Power Ball destroys an indestructible brick (0x9d) on first hit.
@@ -3200,7 +3277,7 @@ mod tests {
         let cy = (er.y1 + er.y2) * 0.5;
         g.balls.push(Ball {
             x: cx, y: cy, vx: 0.3, vy: 0.2,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
         });
         g.update_balls(&assets, &inp);
         assert!(g.enemies.is_empty(), "lead ball kills enemy on contact");
@@ -3216,7 +3293,7 @@ mod tests {
         let cy = (er.y1 + er.y2) * 0.5;
         g.balls.push(Ball {
             x: cx, y: cy, vx: 0.3, vy: 0.2,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
         });
         g.update_balls(&assets, &inp);
         assert!(g.enemies.is_empty());
@@ -3315,5 +3392,163 @@ mod tests {
             g.draw(&mut c, &assets);
         }
         assert!(g.score > 0);
+    }
+
+    fn isolated_level(assets: &Assets) -> Game {
+        let mut g = Game::new(assets, 4, 0);
+        g.racket_spawn_anim = false;
+        g.balls.clear();
+        g.enemies.clear();
+        g.shots.clear();
+        g.pickups.clear();
+        g.effects.clear();
+        g.cells.iter_mut().for_each(|c| { c.btype = 0; c.flags = 0; });
+        g.breakable = 0;
+        g.racket_cx = 160.0;
+        g.racket_cy = 0xbc as f32;
+        g.racket_prev_x = g.racket_cx;
+        g.racket_prev2_x = g.racket_cx;
+        g
+    }
+
+    #[test]
+    fn original_probe_bounce_on_vertical_brick_face() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        // One indestructible brick at col 6, row 4: x=112..127, y=56..63.
+        // Test spell sprite is 7x7 with dx=-2,dy=-4, so its box is
+        // [floor(x)-2, floor(y)-4] .. +5,+5.
+        let idx = 4 * 18 + 6;
+        g.cells[idx].btype = 0x9d;
+        // Pre-move ball at (108,61): box x=106..111 (outside brick column),
+        // y=57..62 (inside row 4). After +1 px x it touches the brick face at
+        // x=112 with box y still fully inside row 4.
+        g.balls.push(Ball {
+            x: 108.0, y: 61.0, vx: 1.0, vy: 0.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+        });
+        let inp = GameInput::default();
+        g.update_balls(&assets, &inp);
+        assert_eq!(g.cells[idx].btype, 0x9d, "indestructible brick stays");
+        assert_eq!(g.balls[0].vx, -1.0, "vertical brick face flips vx only");
+        assert_eq!(g.balls[0].vy, 0.0, "vertical brick face must not flip vy");
+        assert_eq!(g.balls[0].x, 109.0, "original FUN_2baf0 never snaps position");
+        // Next frame the ball moves back to x=108 so its box ends at 111 and
+        // the trailing probe points are outside the brick: no double bounce.
+        g.update_balls(&assets, &inp);
+        assert_eq!(g.balls[0].vx, -1.0, "ball leaves the face without re-bouncing");
+        assert_eq!(g.balls[0].vy, 0.0);
+        assert_eq!(g.balls[0].x, 108.0);
+    }
+
+    #[test]
+    fn probe_corner_hit_on_vertical_wall_combines_normals() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        // Vertical wall column 6 rows 3..=6.
+        for row in 3..=6usize { g.cells[row * 18 + 6].btype = 0x9d; }
+        // Ball moving up-right; after movement its box is x=107..112,
+        // y=64..69. Top-right probe (112,64) lies on row 5's top boundary
+        // (FUN_2c6a0: dx=0 >= dy=0 -> flip vy), while bottom-right probe
+        // (112,69) is closer to the vertical face (dx=0 < dy=5 -> flip vx),
+        // so both axes flip exactly as the original probe aggregation does.
+        g.balls.push(Ball {
+            x: 108.0, y: 69.0, vx: 1.0, vy: -1.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+        });
+        let inp = GameInput::default();
+        g.update_balls(&assets, &inp);
+        assert_eq!(g.balls[0].vx, -1.0);
+        assert!(g.balls[0].vy != -1.0, "a corner probe against the wall must also flip vy");
+    }
+
+    #[test]
+    fn horde_knife_pickups_spawn_and_render_in_horde_phase() {
+        let mut assets = Assets::test_assets();
+        // Make pickup sprite 68 (Knife, group 1) a visible green 4x4 block.
+        let mut pal = [0u32; 256];
+        pal[1] = 0x00ff00;
+        assets.pal_play = crate::assets::Palette::from_colors(pal);
+        let sp = &mut assets.spell.sprites[67];
+        sp.w = 4; sp.h = 4; sp.dx = 0; sp.dy = 0; sp.pix.fill(1);
+
+        let mut g = isolated_level(&assets);
+        g.debug_start_horde(&assets, 1);
+        g.enemies.clear();
+        g.pickups.clear();
+        g.effects.clear();
+        g.racket_spawn_anim = false;
+
+        // Enemy timer expiry in horde (FUN_2e350) drops a knife at the
+        // enemy's pre-movement coordinates.
+        g.spawn_enemy(&assets, 0, 100.0, 40.0);
+        g.enemies[0].move_timer = 1;
+        g.enemies[0].x = 100.0;
+        g.enemies[0].y = 40.0;
+        g.update_enemies(&assets);
+        assert_eq!(g.pickups.len(), 1);
+        assert_eq!(g.pickups[0].spell, 1);
+        assert_eq!((g.pickups[0].x, g.pickups[0].y), (100.0, 40.0));
+
+        // Horde pickup handler uses 2 px/frame, and draw() must render the
+        // falling knife even though the phase is Horde, not Normal.
+        g.pickups.clear();
+        g.spawn_pickup(&assets, 1, 1, 160.0, 32.0);
+        assert_eq!(g.pickups.len(), 1);
+        let mut c = Canvas::new(320, 200);
+        g.draw(&mut c, &assets);
+        assert_eq!(c.pix[32 * 320 + 160], 0x00ff00, "falling knife pickup must be visible in horde");
+
+        // Regression guard: the same pickup in a non-horde phase still draws.
+        g.phase = Phase::Normal;
+        let mut c2 = Canvas::new(320, 200);
+        g.draw(&mut c2, &assets);
+        assert_eq!(c2.pix[32 * 320 + 160], 0x00ff00);
+    }
+
+    #[test]
+    fn weapon_cooldown_and_shot_collision_follow_fun_2cb00() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        g.apply_spell(&assets, 23, 1); // Rapid Shoot: kind 0, cooldown 4/4, max 1, speed 5
+        assert_eq!(g.weapon.as_ref().unwrap().cooldown, 4);
+        let mut inp = GameInput::default();
+        inp.right_pressed = true;
+        // Original FUN_2cb00 decrements while cooldown != 0 and only fires
+        // on a later frame when cooldown == 0.
+        for expected in [3, 2, 1, 0] {
+            g.update_weapon(&assets, &inp);
+            assert!(g.shots.is_empty(), "must not fire while decrementing");
+            assert_eq!(g.weapon.as_ref().unwrap().cooldown, expected);
+        }
+        g.update_weapon(&assets, &inp);
+        assert_eq!(g.shots.len(), 1, "fires on the frame after reaching zero");
+        assert_eq!(g.shots[0].kind, 0);
+        assert_eq!(g.shots[0].y, 0xbc as f32, "FUN_2d38c uses racket queue x/y");
+        assert_eq!(g.shots[0].vy, -5.0);
+        assert_eq!(g.weapon.as_ref().unwrap().cooldown, 4);
+        // With max_shots=1, cooldown reaches 0 and stays 0 while the bullet
+        // is still alive; no second bullet can spawn.
+        for _ in 0..10 { g.update_weapon(&assets, &inp); }
+        assert_eq!(g.shots.len(), 1);
+        assert_eq!(g.weapon.as_ref().unwrap().cooldown, 0);
+
+        // Shot brick collision uses the shot's centre row and x-span columns,
+        // not its full sprite rectangle: touching a row-4 brick from below
+        // with centre still in row 3 must not consume the shot.
+        g.shots.clear();
+        let idx = 4 * 18 + 6;
+        g.cells[idx].btype = 0x9d;
+        g.shots.push(Shot { x: 120.0, y: 57.0, vx: 0.0, vy: 0.0, kind: 0 });
+        let r = g.shot_rect(&assets, &g.shots[0]);
+        let cy = ((r.y1 + r.y2) * 0.5) as i32;
+        assert!(r.y2 > 56.0 && cy < 56, "box touches row 4 while centre stays in row 3");
+        g.update_shots(&assets);
+        assert_eq!(g.cells[idx].btype, 0x9d);
+        assert_eq!(g.shots.len(), 1, "centre-row miss leaves the shot alive");
+        // Centre now row 4: the shot hits and is consumed.
+        g.shots[0].y = 60.0;
+        g.update_shots(&assets);
+        assert_eq!(g.shots.len(), 0, "non-heavy shot is consumed on a brick");
     }
 }

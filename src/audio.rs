@@ -75,31 +75,33 @@ extern "C" fn audio_callback(user: *mut c_void, output: *mut f32, frame_count: u
 
         let music_gain = if st.music_muted { 0.0 } else { st.music_volume as f32 / 100.0 };
         let sfx_gain = if st.sfx_muted { 0.0 } else { st.sfx_volume as f32 / 100.0 };
-        let current = st.current.clone();
-        let mut music_pos = st.music_pos;
 
         let state_ref = &mut *st;
         let tracks = &state_ref.tracks;
+        // Resolve the current music track once per callback instead of doing
+        // a HashMap lookup and string hash for every PCM sample.
+        let current_track = state_ref.current.as_deref().and_then(|name| tracks.get(name));
+        let (music_data, music_looped): (&[u8], bool) = match current_track {
+            Some(track) => (track.data.as_slice(), track.looped),
+            None => (&[], false),
+        };
         let voices = &mut state_ref.voices;
         let sfx = &state_ref.sfx;
+        let mut music_pos = state_ref.music_pos;
 
         for sample in out.iter_mut() {
             let mut music_delta = 0i32;
 
-            if let Some(name) = current.as_deref() {
-                if let Some(track) = tracks.get(name) {
-                    if !track.data.is_empty() {
-                        if music_pos < track.data.len() {
-                            music_delta += track.data[music_pos] as i32 - 128;
-                            music_pos += 1;
-                            if music_pos >= track.data.len() && track.looped {
-                                music_pos = 0;
-                            }
-                        } else if track.looped {
-                            music_pos = 1.min(track.data.len());
-                            music_delta += track.data[0] as i32 - 128;
-                        }
+            if !music_data.is_empty() {
+                if music_pos < music_data.len() {
+                    music_delta += music_data[music_pos] as i32 - 128;
+                    music_pos += 1;
+                    if music_pos >= music_data.len() && music_looped {
+                        music_pos = 0;
                     }
+                } else if music_looped {
+                    music_pos = 1.min(music_data.len());
+                    music_delta += music_data[0] as i32 - 128;
                 }
             }
 

@@ -24,6 +24,7 @@ use x11present::X11Shm;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 const INITIAL_W: usize = 960;
 const INITIAL_H: usize = 720;
@@ -213,6 +214,7 @@ struct Presenter {
     row_cache: Vec<u32>,
     gpu: Option<GpuPresenter>,
     gpu_failed: bool,
+    gpu_disabled: bool,
     shm: Option<X11Shm>,
     shm_failed: bool,
 }
@@ -226,6 +228,7 @@ impl Presenter {
             row_cache: Vec::new(),
             gpu: None,
             gpu_failed: false,
+            gpu_disabled: std::env::var_os("KE_NO_GPU").is_some(),
             shm: None,
             shm_failed: false,
         }
@@ -261,7 +264,7 @@ impl Presenter {
 
         // Best path: upload the small canvas as a texture and let the GPU
         // stretch it to the window.  No per-pixel CPU work at all.
-        if !self.gpu_failed {
+        if !self.gpu_failed && !self.gpu_disabled {
             let gpu_ok = match self.gpu.as_mut() {
                 Some(g) => g.ensure_size(self.win_w, self.win_h),
                 None => {
@@ -275,7 +278,7 @@ impl Presenter {
                 }
             };
             if gpu_ok {
-                if let Some(g) = self.gpu.as_ref() {
+                if let Some(g) = self.gpu.as_mut() {
                     g.present(
                         &canvas.pix,
                         canvas.w,
@@ -520,9 +523,12 @@ fn draw_menu(canvas: &mut Canvas, assets: &Assets, frame: u64, code_entry: bool,
         draw_scaled_label(canvas, assets, text, 157, rect_y + 1, 2, pal);
     }
 
-    // Original FUN_000138fc: animated mouse ball follows the cursor while it is
-    // above y=199 (sprites 1..46 from KE_MENU.BOB, duration 1 frame each).
-    if mouse_valid && mouse_y < 199.0 {
+    // Original FUN_000138fc draws the animated mouse ball (sprites 1..46 from
+    // KE_MENU.BOB, duration 1 frame each) while y < 199 because the original
+    // gameplay screens are 320x200. The full-version menu is 320x240 and the
+    // port's SETUP button/footer live below y=199, so the OS cursor must not
+    // vanish there: draw the in-game pointer over the whole 240-line canvas.
+    if mouse_valid && mouse_y < 240.0 {
         let sp_num = MENU_MOUSE_BALL[mouse_ball_step % MENU_MOUSE_BALL.len()];
         canvas.draw_sprite(&assets.menu, sp_num, mouse_x.round() as i32, mouse_y.round() as i32, &assets.pal_menubob);
     }
@@ -1241,6 +1247,12 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
         let mut quit = false;
         let mut menu_ball_step: usize = 0;
         let mut was_menu = false;
+        let profile = std::env::var_os("KE_PROFILE").is_some();
+        let mut prof_last = Instant::now();
+        let mut prof_frames = 0u32;
+        let mut prof_sum = 0f64;
+        let mut prof_max = 0f64;
+        let mut prof_slow = 0u32;
 
         while window.is_open() && !quit {
             frame += 1;
@@ -1646,6 +1658,36 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
 
             presenter.present(&mut window, &mut out, &canvas);
             audio.update();
+            if profile {
+                let now = Instant::now();
+                let dt_ms = now.duration_since(prof_last).as_secs_f64() * 1000.0;
+                prof_last = now;
+                prof_frames += 1;
+                prof_sum += dt_ms;
+                if dt_ms > prof_max { prof_max = dt_ms; }
+                if dt_ms > 25.0 { prof_slow += 1; }
+                if prof_frames >= 120 {
+                    let avg = prof_sum / prof_frames as f64;
+                    let screen_tag = match &screen {
+                        Screen::Title { .. } => "title",
+                        Screen::Menu { .. } => "menu",
+                        Screen::Scores => "scores",
+                        Screen::Info { .. } => "info",
+                        Screen::Options { .. } => "options",
+                        Screen::Game(_) => "game",
+                        Screen::Ending { .. } => "ending",
+                        Screen::NameEntry { .. } => "name",
+                    };
+                    eprintln!(
+                        "[profile] {:7} frames={} avg={:.2}ms max={:.2}ms slow(>25ms)={} win={}x{}",
+                        screen_tag, prof_frames, avg, prof_max, prof_slow, win_w, win_h
+                    );
+                    prof_frames = 0;
+                    prof_sum = 0.0;
+                    prof_max = 0.0;
+                    prof_slow = 0;
+                }
+            }
         }
     Ok(())
 }
@@ -1655,4 +1697,36 @@ fn kp_raw(raw: &RawInput, ch: u8) -> bool { raw.text_keys.iter().any(|&c| c == c
 fn is_text_entry(screen: &Screen) -> bool {
     matches!(screen,
         Screen::Menu { code_entry: true, .. } | Screen::NameEntry { .. })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use assets::Assets;
+
+    #[test]
+    fn menu_pointer_is_drawn_below_y_199() {
+        let mut assets = Assets::test_assets();
+        let mut pal = [0u32; 256];
+        pal[1] = 0x00ff00;
+        assets.pal_menubob = assets::Palette::from_colors(pal);
+        // MENU_MOUSE_BALL[0] is sprite 15 (1-based) = index 14.
+        let sp = &mut assets.menu.sprites[14];
+        sp.w = 4; sp.h = 4; sp.dx = 0; sp.dy = 0; sp.pix.fill(1);
+        let mut canvas = Canvas::new(W, 240);
+        draw_menu(
+            &mut canvas, &assets, 0, false, "", "", None, false,
+            160.0, 220.0, true, 0,
+        );
+        assert_eq!(canvas.pix[220 * W + 160], 0x00ff00,
+            "in-game mouse ball must remain visible in the 320x240 menu's bottom area");
+        // Off-canvas mouse coordinates must still be ignored.
+        let mut canvas2 = Canvas::new(W, 240);
+        draw_menu(
+            &mut canvas2, &assets, 0, false, "", "", None, false,
+            160.0, 245.0, true, 0,
+        );
+        assert!(canvas2.pix.iter().all(|&p| p == 0),
+            "cursor outside the 240-line canvas is not drawn");
+    }
 }
