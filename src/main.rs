@@ -79,12 +79,69 @@ fn save_highscores(data_dir: &Path, v: &[HighScore]) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Options {
+    music_volume: u8,
+    sfx_volume: u8,
+    music_muted: bool,
+    sfx_muted: bool,
+    start_level: usize,
+    start_lives: i32,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            music_volume: 100,
+            sfx_volume: 100,
+            music_muted: false,
+            sfx_muted: false,
+            start_level: 0,
+            start_lives: 4,
+        }
+    }
+}
+
+fn load_options(data_dir: &Path) -> Options {
+    let mut o = Options::default();
+    if let Ok(data) = fs::read_to_string(data_dir.join("options.lst")) {
+        for line in data.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue; };
+            match k.trim() {
+                "music_volume" => if let Ok(n) = v.trim().parse::<u8>() { o.music_volume = n.min(100); },
+                "sfx_volume" => if let Ok(n) = v.trim().parse::<u8>() { o.sfx_volume = n.min(100); },
+                "music_muted" => o.music_muted = v.trim() == "1",
+                "sfx_muted" => o.sfx_muted = v.trim() == "1",
+                "start_level" => if let Ok(n) = v.trim().parse::<usize>() { o.start_level = n.min(59); },
+                "start_lives" => if let Ok(n) = v.trim().parse::<i32>() { o.start_lives = n.clamp(1, 10); },
+                _ => {}
+            }
+        }
+    }
+    o
+}
+
+fn save_options(data_dir: &Path, o: &Options) {
+    if fs::create_dir_all(data_dir).is_err() { return; }
+    if let Ok(mut f) = fs::File::create(data_dir.join("options.lst")) {
+        let _ = writeln!(f, "music_volume={}", o.music_volume);
+        let _ = writeln!(f, "sfx_volume={}", o.sfx_volume);
+        let _ = writeln!(f, "music_muted={}", if o.music_muted { 1 } else { 0 });
+        let _ = writeln!(f, "sfx_muted={}", if o.sfx_muted { 1 } else { 0 });
+        let _ = writeln!(f, "start_level={}", o.start_level);
+        let _ = writeln!(f, "start_lives={}", o.start_lives);
+    }
+}
+
 struct RawInput {
     mx: f32, // window pixels 0..960
     my: f32, // window pixels 0..720
     mouse_valid: bool,
     left_pressed: bool,
     right_pressed: bool,
+    /// Logical canvas coordinates of this frame's left/right click event.
+    left_click: Option<(f32, f32)>,
+    right_click: Option<(f32, f32)>,
     ctrl_down: bool,
     ctrl_pressed: bool,
     space_pressed: bool,
@@ -100,6 +157,8 @@ struct RawInput {
     down_arrow: bool,
     left_arrow_pressed: bool,
     right_arrow_pressed: bool,
+    up_arrow_pressed: bool,
+    down_arrow_pressed: bool,
     any_key: bool,
     hex_keys: Vec<u8>,
     text_keys: Vec<u8>,
@@ -363,6 +422,8 @@ fn read_raw(window: &Window, edges: &mut EdgeState, rect: &ContentRect, canvas_h
     RawInput {
         mx, my, mouse_valid,
         left_pressed, right_pressed,
+        left_click: None,
+        right_click: None,
         ctrl_down, ctrl_pressed,
         space_pressed: kp(Key::Space),
         escape_pressed: kp(Key::Escape),
@@ -377,6 +438,8 @@ fn read_raw(window: &Window, edges: &mut EdgeState, rect: &ContentRect, canvas_h
         down_arrow: kd(Key::Down),
         left_arrow_pressed: kp(Key::Left),
         right_arrow_pressed: kp(Key::Right),
+        up_arrow_pressed: kp(Key::Up),
+        down_arrow_pressed: kp(Key::Down),
         any_key,
         hex_keys,
         text_keys,
@@ -450,7 +513,7 @@ fn draw_menu(canvas: &mut Canvas, assets: &Assets, frame: u64, code_entry: bool,
         (70, "PLAY", &label_pal_play),
         (111, "SCORES", &label_pal_scores),
         (151, "INFO", &label_pal_info),
-        (190, "ABOUT", &assets.pal_menu_text),
+        (190, "SETUP", &assets.pal_menu_text),
     ];
     for (rect_y, text, pal) in labels {
         canvas.fill_rect(110, rect_y, 94, 17, 0x000000);
@@ -687,71 +750,130 @@ fn draw_info(canvas: &mut Canvas, assets: &Assets, page: usize) {
     draw_info_page(canvas, assets, p, INFO_BODIES[p]);
 }
 
-const ABOUT_TEXT: &str = "          ABOUT THIS PORT
+const OPTION_ROWS: usize = 6;
+// Nominal draw_text y (glyphs are 8 px tall with dy = -8, so they occupy y-8..y).
+const OPTION_ROW_Y: i32 = 60;
+const OPTION_ROW_STEP: i32 = 27;
+const OPTION_MINUS_X: i32 = 136;
+const OPTION_PLUS_X: i32 = 204;
+const OPTION_TOGGLE_X: i32 = 150;
+const OPTION_BOX_Y_OFF: i32 = -12;
+const OPTION_BOX_W: i32 = 20;
+const OPTION_BOX_H: i32 = 15;
+const OPTION_TOGGLE_W: i32 = 56;
 
- KRYPTON EGG WAS CREATED BY C2V AND RELEASED IN 1994. THIS IS AN UNOFFICIAL FAN REIMPLEMENTATION WRITTEN IN RUST. IT DOES NOT INCLUDE ORIGINAL GAME ASSETS. TO PLAY YOU MUST SUPPLY A KE.RSC FILE FROM A LEGAL COPY OF THE ORIGINAL GAME. THE ORIGINAL GAME ART MUSIC LEVELS AND NAME REMAIN THE PROPERTY OF THEIR RESPECTIVE OWNERS. SOURCE CODE IS LICENSED UNDER THE GNU GENERAL PUBLIC LICENSE VERSION 3 OR LATER. ORIGINAL GAME AND IDEAS BY ALEXANDRE KRAL. PC PROGRAMMING BY XAVIER KRAL. PC COVER PAGE BY PHILIPPE GEURTEN.
-
-PRESS ESCAPE TO RETURN.";
-
-fn wrap_preserve<F: Fn(u8) -> Option<usize>>(bank: &assets::Bank, mapper: F, cfg: TextCfg, text: &str) -> Vec<(String, i32)> {
-    let mut out = Vec::new();
-    let right_bound = 314;
-    let space_w = measure_line(bank, &mapper, cfg, " ");
-    for (line_idx, raw) in text.split('\n').enumerate() {
-        let first_x = if line_idx == 0 { 8 } else { 6 };
-        let mut cur = String::new();
-        let mut cur_x = first_x;
-        let mut x = first_x;
-        let chars: Vec<char> = raw.chars().collect();
-        let mut i = 0;
-        while i < chars.len() {
-            if chars[i] == ' ' {
-                cur.push(' ');
-                x += space_w;
-                i += 1;
-                continue;
-            }
-            let mut j = i;
-            while j < chars.len() && chars[j] != ' ' { j += 1; }
-            let word: String = chars[i..j].iter().collect();
-            let ww = measure_line(bank, &mapper, cfg, &word);
-            if x + ww > right_bound {
-                out.push((cur, cur_x));
-                cur = word;
-                cur_x = 6;
-                x = 6 + ww;
-            } else {
-                cur.push_str(&word);
-                x += ww;
-            }
-            i = j;
-        }
-        out.push((cur, cur_x));
-    }
-    out
+fn draw_option_box(canvas: &mut Canvas, x: i32, y: i32, w: i32, h: i32) {
+    canvas.fill_rect(x, y, w, h, 0x000000);
+    canvas.fill_rect(x, y, w, 1, 0xffffff);
+    canvas.fill_rect(x, y + h - 1, w, 1, 0xffffff);
+    canvas.fill_rect(x, y, 1, h, 0xffffff);
+    canvas.fill_rect(x + w - 1, y, 1, h, 0xffffff);
 }
 
-fn draw_about(canvas: &mut Canvas, assets: &Assets) {
+fn draw_options(canvas: &mut Canvas, assets: &Assets, opts: &Options, selected: usize) {
     canvas.clear(0);
     canvas.draw_screen_top(&assets.scr_order);
+    let pal = &assets.pal_order_text;
     let cfg = TextCfg { spacing: 1, line_height: 3, proportional: true };
-    let lines = wrap_preserve(&assets.menu, render::menu_glyph, cfg, ABOUT_TEXT);
-    let mut y = 16;
-    let last_line = lines.len().saturating_sub(1);
-    for (i, (line, x)) in lines.iter().enumerate() {
-        if !line.is_empty() {
-            if i == 0 || i == last_line {
-                // Center the title and the bottom "press escape" line.
-                let trimmed = line.trim();
-                let w = measure_line(&assets.menu, render::menu_glyph, cfg, trimmed);
-                draw_text(canvas, &assets.menu, render::menu_glyph, &assets.pal_order_text, cfg,
-                          (W as i32 - w).max(0) / 2, y, 0, trimmed);
-            } else {
-                draw_text(canvas, &assets.menu, render::menu_glyph, &assets.pal_order_text, cfg,
-                          *x, y, 0, line);
+
+    let title = "OPTIONS";
+    let tw = measure_line(&assets.menu, render::menu_glyph, cfg, title);
+    draw_text(canvas, &assets.menu, render::menu_glyph, pal, cfg,
+              (W as i32 - tw).max(0) / 2, 16, 0, title);
+
+    let labels = [
+        "MUSIC VOLUME", "SFX VOLUME", "MUSIC MUTE", "SFX MUTE",
+        "START LEVEL", "START LIVES",
+    ];
+    for i in 0..OPTION_ROWS {
+        let y = OPTION_ROW_Y + i as i32 * OPTION_ROW_STEP;
+        draw_text(canvas, &assets.menu, render::menu_glyph, pal, cfg, 14, y, 0, labels[i]);
+
+        if i == selected {
+            let (ox, oy, ow, oh) = (8, y - 15, 304, 20);
+            canvas.fill_rect(ox, oy, ow, 1, 0xffffff);
+            canvas.fill_rect(ox, oy + oh - 1, ow, 1, 0xffffff);
+            canvas.fill_rect(ox, oy, 1, oh, 0xffffff);
+            canvas.fill_rect(ox + ow - 1, oy, 1, oh, 0xffffff);
+        }
+
+        let by = y + OPTION_BOX_Y_OFF;
+        if i < 2 || i >= 4 {
+            draw_option_box(canvas, OPTION_MINUS_X, by, OPTION_BOX_W, OPTION_BOX_H);
+            canvas.fill_rect(OPTION_MINUS_X + 4, y - 6, 12, 2, 0xffffff);
+            draw_option_box(canvas, OPTION_PLUS_X, by, OPTION_BOX_W, OPTION_BOX_H);
+            canvas.fill_rect(OPTION_PLUS_X + 4, y - 6, 12, 2, 0xffffff);
+            canvas.fill_rect(OPTION_PLUS_X + 9, y - 10, 2, 10, 0xffffff);
+            let text = match i {
+                0 => format!("{}", opts.music_volume),
+                1 => format!("{}", opts.sfx_volume),
+                4 => format!("{:02}", opts.start_level + 1),
+                _ => format!("{:02}", opts.start_lives),
+            };
+            let tw = measure_line(&assets.menu, render::menu_glyph, cfg, &text);
+            let center = (OPTION_MINUS_X + OPTION_BOX_W + OPTION_PLUS_X) / 2;
+            draw_text(canvas, &assets.menu, render::menu_glyph, pal, cfg,
+                      center - tw / 2, y, 0, &text);
+        } else {
+            draw_option_box(canvas, OPTION_TOGGLE_X, by, OPTION_TOGGLE_W, OPTION_BOX_H);
+            let muted = if i == 2 { opts.music_muted } else { opts.sfx_muted };
+            let text = if muted { "ON" } else { "OFF" };
+            let tw = measure_line(&assets.menu, render::menu_glyph, cfg, text);
+            let center = OPTION_TOGGLE_X + OPTION_TOGGLE_W / 2;
+            draw_text(canvas, &assets.menu, render::menu_glyph, pal, cfg,
+                      center - tw / 2, y, 0, text);
+        }
+    }
+
+    let footer = "ESC TO GO BACK";
+    let fw = measure_line(&assets.menu, render::menu_glyph, cfg, footer);
+    draw_text(canvas, &assets.menu, render::menu_glyph, pal, cfg,
+              (W as i32 - fw).max(0) / 2, 228, 0, footer);
+}
+
+fn options_adjust(row: usize, delta: i32, opts: &mut Options, audio: &mut AudioSys, data_dir: &Path) {
+    match row {
+        0 => {
+            let v = (opts.music_volume as i32 + delta * 10).clamp(0, 100) as u8;
+            if v != opts.music_volume {
+                opts.music_volume = v;
+                audio.set_music_volume(v);
+                save_options(data_dir, opts);
             }
         }
-        y += 11;
+        1 => {
+            let v = (opts.sfx_volume as i32 + delta * 10).clamp(0, 100) as u8;
+            if v != opts.sfx_volume {
+                opts.sfx_volume = v;
+                audio.set_sfx_volume(v);
+                save_options(data_dir, opts);
+            }
+        }
+        2 => {
+            opts.music_muted = !opts.music_muted;
+            audio.set_music_muted(opts.music_muted);
+            save_options(data_dir, opts);
+        }
+        3 => {
+            opts.sfx_muted = !opts.sfx_muted;
+            audio.set_sfx_muted(opts.sfx_muted);
+            save_options(data_dir, opts);
+        }
+        4 => {
+            let v = (opts.start_level as i32 + delta).clamp(0, 59) as usize;
+            if v != opts.start_level {
+                opts.start_level = v;
+                save_options(data_dir, opts);
+            }
+        }
+        5 => {
+            let v = (opts.start_lives + delta).clamp(1, 10);
+            if v != opts.start_lives {
+                opts.start_lives = v;
+                save_options(data_dir, opts);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -812,7 +934,7 @@ enum Screen {
     Menu { code_entry: bool, code_buf: String, msg: String, msg_timer: u32 },
     Scores,
     Info { page: usize, timer: u32 },
-    About,
+    Options { selected: usize, hold: i32 },
     Game(Game),
     Ending { page: usize, timer: u32, score: u32 },
     NameEntry { name: String, score: u32 },
@@ -1087,12 +1209,17 @@ fn run() -> Result<(), String> {
     let rsc_path = resolve_rsc(cfg.rsc)?;
     let assets = Assets::from_rsc(&rsc_path)
         .map_err(|e| format!("failed to load {}: {}", rsc_path.display(), e))?;
-    let audio = AudioSys::new(&assets);
+    let mut audio = AudioSys::new(&assets);
+    let opts = load_options(&cfg.data_dir);
+    audio.set_music_volume(opts.music_volume);
+    audio.set_sfx_volume(opts.sfx_volume);
+    audio.set_music_muted(opts.music_muted);
+    audio.set_sfx_muted(opts.sfx_muted);
     let highs = load_highscores(&cfg.data_dir);
-    run_game(assets, audio, cfg.data_dir, highs)
+    run_game(assets, audio, cfg.data_dir, highs, opts)
 }
 
-fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: Vec<HighScore>) -> Result<(), String> {
+fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: Vec<HighScore>, mut opts: Options) -> Result<(), String> {
 
         let mut window = create_window();
         let icon = make_window_icon(&assets);
@@ -1108,8 +1235,6 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
 
         let mut screen = Screen::Title { t: 0 };
         let mut frame: u64 = 0;
-        let mut start_level: usize = 0;
-        let mut start_lives: i32 = 4;
         let mut cheat_horde = false;
         let mut cheat_boss = false;
         let mut last_code: Option<String> = None;
@@ -1124,7 +1249,7 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
             if in_menu && !was_menu { menu_ball_step = 0; }
             was_menu = in_menu;
             let canvas_h = match screen {
-                Screen::Menu { .. } | Screen::About => 240,
+                Screen::Menu { .. } | Screen::Options { .. } => 240,
                 _ => 200,
             };
             presenter.prepare(win_w, win_h, W, canvas_h);
@@ -1135,12 +1260,39 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
             // Original DOS game draws its own custom mouse ball in the menu and
             // hides the OS pointer on every screen; restore it only when the window
             // loses focus so the desktop remains usable.
-            let want_hidden = active;
+            let want_hidden = active && !matches!(&screen, Screen::Options { .. });
             if want_hidden != cursor_hidden {
                 window.set_cursor_visibility(!want_hidden);
                 cursor_hidden = want_hidden;
             }
-            let raw = read_raw(&window, &mut edges, &presenter.rect, canvas_h);
+            let mut raw = read_raw(&window, &mut edges, &presenter.rect, canvas_h);
+
+            // Mouse buttons: prefer ButtonPress events from our private X11
+            // connection (window pixels -> logical canvas coordinates) so fast
+            // clicks shorter than a frame are not dropped.  Fall back to
+            // minifb's polled state when no event connection is available.
+            let (left_ev, right_ev) = match mouse_grab.as_mut() {
+                Some(g) => g.poll_clicks(),
+                None => (None, None),
+            };
+            let rect = presenter.rect;
+            let map_click = |p: (f32, f32)| -> (f32, f32) {
+                let nx = ((p.0 - rect.x as f32) / rect.w.max(1) as f32) * W as f32;
+                let ny = ((p.1 - rect.y as f32) / rect.h.max(1) as f32) * canvas_h as f32;
+                (
+                    nx.clamp(0.0, (W as f32 - 0.001).max(0.0)),
+                    ny.clamp(0.0, (canvas_h as f32 - 0.001).max(0.0)),
+                )
+            };
+            if mouse_grab.as_ref().map_or(false, |g| g.is_grabbed()) {
+                raw.left_click = left_ev.map(map_click);
+                raw.right_click = right_ev.map(map_click);
+                raw.left_pressed = raw.left_click.is_some();
+                raw.right_pressed = raw.right_click.is_some();
+            } else {
+                raw.left_click = if raw.left_pressed && raw.mouse_valid { Some((raw.mx, raw.my)) } else { None };
+                raw.right_click = if raw.right_pressed && raw.mouse_valid { Some((raw.mx, raw.my)) } else { None };
+            }
 
             // F toggles fullscreen everywhere except while typing (checkpoint
             // code entry, high-score name entry), where F is a text character.
@@ -1173,10 +1325,16 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                     // Menu option bands (logical 320x240 coordinates, already mapped
                     // through the aspect-preserving content rect).
                     let (mx, my) = (raw.mx, raw.my);
-                    let click = raw.left_pressed && raw.mouse_valid;
+                    let click = raw.left_pressed;
+                    let (cx, cy) = raw.left_click.unwrap_or((mx, my));
                     let hover_idx = if raw.mouse_valid {
                         MENU_BUTTON_RECTS.iter().position(|&(x1, x2, y1, y2)| {
                             mx > x1 && mx < x2 && my > y1 && my < y2
+                        })
+                    } else { None };
+                    let click_idx = if click {
+                        MENU_BUTTON_RECTS.iter().position(|&(x1, x2, y1, y2)| {
+                            cx > x1 && cx < x2 && cy > y1 && cy < y2
                         })
                     } else { None };
 
@@ -1215,15 +1373,15 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                                 } else { None };
                                 let decoded = parsed.and_then(Game::decode_checkpoint_code);
                                 if let Some((lives, cp)) = decoded {
-                                    start_level = (cp * 10).min(59);
-                                    start_lives = lives.max(0).min(63);
+                                    opts.start_level = (cp * 10).min(59);
+                                    opts.start_lives = lives.max(0).min(63);
                                     last_code = Some(format!("{:04X}", parsed.unwrap()));
                                     *msg = "Code accepted.".into();
                                     *msg_timer = 300;
                                 } else {
                                     // FUN_00013ea0 invalid-code path resets (lives=4, level=0)
-                                    start_level = 0;
-                                    start_lives = 4;
+                                    opts.start_level = 0;
+                                    opts.start_lives = 4;
                                     *msg = "Code not recognized.".into();
                                     *msg_timer = 300;
                                 }
@@ -1238,7 +1396,7 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                             quit = true;
                         }
                         if raw.p_pressed {
-                            next = Some(Screen::Game(make_game(&assets, start_level, start_lives, cheat_horde, cheat_boss, highs[0].score)));
+                            next = Some(Screen::Game(make_game(&assets, opts.start_level, opts.start_lives, cheat_horde, cheat_boss, highs[0].score)));
                             audio.play("go");
                         } else if raw.s_pressed {
                             next = Some(Screen::Scores);
@@ -1246,21 +1404,21 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                         } else if kp_raw(&raw, b'I') {
                             next = Some(Screen::Info { page: 0, timer: 0 });
                             audio.play("infos");
-                        } else if kp_raw(&raw, b'O') || kp_raw(&raw, b'A') {
-                            next = Some(Screen::About);
+                        } else if kp_raw(&raw, b'O') {
+                            next = Some(Screen::Options { selected: 0, hold: -1 });
                             audio.play("infos");
                         } else if raw.space_pressed {
                             *code_entry = true;
                             code_buf.clear();
                             msg.clear();
                         } else if click {
-                            if mx < 16.0 && my < 16.0 {
+                            if cx < 16.0 && cy < 16.0 {
                                 // Original menu: left click in the upper-left corner quits to DOS.
                                 quit = true;
                             } else if !raw.ctrl_down {
-                                match hover_idx {
+                                match click_idx {
                                     Some(0) => {
-                                        next = Some(Screen::Game(make_game(&assets, start_level, start_lives, cheat_horde, cheat_boss, highs[0].score)));
+                                        next = Some(Screen::Game(make_game(&assets, opts.start_level, opts.start_lives, cheat_horde, cheat_boss, highs[0].score)));
                                         audio.play("go");
                                     }
                                     Some(1) => {
@@ -1272,7 +1430,7 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                                         audio.play("infos");
                                     }
                                     Some(3) => {
-                                        next = Some(Screen::About);
+                                        next = Some(Screen::Options { selected: 0, hold: -1 });
                                         audio.play("infos");
                                     }
                                     _ => {}
@@ -1319,10 +1477,78 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                         }
                     }
                 }
-                Screen::About => {
+                Screen::Options { selected, hold } => {
                     audio.play("infos");
-                    draw_about(&mut canvas, &assets);
-                    if raw.escape_pressed || raw.space_pressed || raw.enter_pressed || raw.left_pressed {
+                    let (mx, my) = (raw.mx, raw.my);
+                    let click = raw.left_pressed;
+                    let (cx, cy) = raw.left_click.unwrap_or((mx, my));
+
+                    if raw.up_arrow_pressed {
+                        *selected = if *selected == 0 { OPTION_ROWS - 1 } else { *selected - 1 };
+                        *hold = -1;
+                    } else if raw.down_arrow_pressed {
+                        *selected = (*selected + 1) % OPTION_ROWS;
+                        *hold = -1;
+                    }
+
+                    // minifb's "pressed" edge arrives one update after the key
+                    // goes down, so only start repeating once a press has been
+                    // seen (hold > 0); hold == -1 means idle.
+                    let mut adjust = 0i32;
+                    if raw.left_arrow_pressed {
+                        adjust = -1;
+                        *hold = 8;
+                    } else if raw.right_arrow_pressed {
+                        adjust = 1;
+                        *hold = 8;
+                    } else if *hold > 0 {
+                        *hold -= 1;
+                        if *hold == 0 {
+                            if raw.left_arrow {
+                                adjust = -1;
+                                *hold = 8;
+                            } else if raw.right_arrow {
+                                adjust = 1;
+                                *hold = 8;
+                            }
+                        }
+                    } else if *hold == 0 {
+                        *hold = -1;
+                    }
+                    if adjust != 0 {
+                        options_adjust(*selected, adjust, &mut opts, &mut audio, &data_dir);
+                    }
+                    if raw.space_pressed || raw.enter_pressed {
+                        options_adjust(*selected, 1, &mut opts, &mut audio, &data_dir);
+                    }
+
+                    if click {
+                        for i in 0..OPTION_ROWS {
+                            let ry = OPTION_ROW_Y + i as i32 * OPTION_ROW_STEP;
+                            if cy >= (ry - 15) as f32 && cy <= (ry + 5) as f32
+                                && cx >= 8.0 && cx <= 312.0
+                            {
+                                *selected = i;
+                            }
+                        }
+                        let ry = OPTION_ROW_Y + *selected as i32 * OPTION_ROW_STEP;
+                        let by = ry + OPTION_BOX_Y_OFF;
+                        let in_rect = |x: f32, y: f32, w: f32, h: f32| {
+                            cx >= x && cx <= x + w && cy >= y && cy <= y + h
+                        };
+                        if *selected < 2 || *selected >= 4 {
+                            if in_rect(OPTION_MINUS_X as f32, by as f32, OPTION_BOX_W as f32, OPTION_BOX_H as f32) {
+                                options_adjust(*selected, -1, &mut opts, &mut audio, &data_dir);
+                            } else if in_rect(OPTION_PLUS_X as f32, by as f32, OPTION_BOX_W as f32, OPTION_BOX_H as f32) {
+                                options_adjust(*selected, 1, &mut opts, &mut audio, &data_dir);
+                            }
+                        } else if in_rect(OPTION_TOGGLE_X as f32, by as f32, OPTION_TOGGLE_W as f32, OPTION_BOX_H as f32) {
+                            options_adjust(*selected, 1, &mut opts, &mut audio, &data_dir);
+                        }
+                    }
+
+                    draw_options(&mut canvas, &assets, &opts, *selected);
+                    if raw.escape_pressed {
                         next = Some(Screen::Menu { code_entry: false, code_buf: String::new(), msg: String::new(), msg_timer: 0 });
                         audio.play("menu");
                     }
@@ -1339,8 +1565,8 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                         last_code = Some(code.clone());
                         if let Ok(c) = u16::from_str_radix(&code, 16) {
                             if let Some((lives, cp)) = Game::decode_checkpoint_code(c) {
-                                start_level = (cp * 10).min(59);
-                                start_lives = lives.max(0).min(63);
+                                opts.start_level = (cp * 10).min(59);
+                                opts.start_lives = lives.max(0).min(63);
                             }
                         }
                     }

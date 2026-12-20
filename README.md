@@ -59,7 +59,7 @@ directly from `KE.RSC` at runtime.
 | `P` / click **PLAY** | Start game |
 | `S` / click **SCORES** | Hall of Fame |
 | `I` / click **INFO** | Original info pages |
-| `O`, `A` / click **ABOUT** | About this port |
+| `O` / click **SETUP** | Options: music/SFX volume & mute, start level, start lives |
 | `Space` | Checkpoint / cheat code entry |
 | `F` | Toggle fullscreen |
 | `Esc` / `X` | Quit |
@@ -72,6 +72,12 @@ directly from `KE.RSC` at runtime.
 | `P` / `Space` | Pause |
 | `S` | Mute |
 | `Esc` | Kill racket (lose a life) |
+
+The SETUP menu adjusts music/SFX volume (10% steps), music/SFX mute,
+start level (1-60) and start lives (1-10). Up/Down select a row, Left/Right
+(or held arrows) adjust it, Space/Enter toggles/adjusts, and the on-screen
+minus/plus and ON/OFF boxes can be clicked. Settings are saved to
+`options.lst` in the same data directory as `highscores.lst`.
 
 `Space` also advances info/ending pages and confirms high-score name entry.
 Valid checkpoint codes restore both level and lives; original menu codes
