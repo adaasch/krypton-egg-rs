@@ -529,7 +529,7 @@ fn draw_menu(canvas: &mut Canvas, assets: &Assets, frame: u64, code_entry: bool,
 
     let pal = &assets.pal_menu_text;
     let cfg = TextCfg { spacing: 1, line_height: 3, proportional: true };
-    let version = "Unofficial Rust Port 0.1 60 levels";
+    let version = "Unofficial Rust Port 0.2 60 levels";
     let vw = measure_line(&assets.menu, render::menu_glyph, cfg, version);
     draw_text(canvas, &assets.menu, render::menu_glyph, pal, cfg,
               (W as i32 - vw) / 2, 62, 0, version);
