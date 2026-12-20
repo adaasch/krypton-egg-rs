@@ -1,18 +1,24 @@
 mod assets;
 mod audio;
 mod formats;
+mod fullscreen;
 mod game;
+mod glpresent;
 mod mousegrab;
 mod render;
 mod rsc;
 mod tables;
+mod x11present;
 
 use assets::Assets;
 use audio::AudioSys;
+use fullscreen::Fullscreen;
+use glpresent::GpuPresenter;
 use game::{Game, GameInput, GameStatus};
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use mousegrab::MouseGrab;
 use render::{draw_text, measure_line, Canvas, TextCfg, W};
+use x11present::X11Shm;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -83,6 +89,7 @@ struct RawInput {
     escape_pressed: bool,
     p_pressed: bool,
     s_pressed: bool,
+    f_pressed: bool,
     enter_pressed: bool,
     backspace_pressed: bool,
     left_arrow: bool,
@@ -138,6 +145,15 @@ struct Presenter {
     rect: ContentRect,
     xs: Vec<usize>,
     ys: Vec<usize>,
+    /// One horizontally scaled copy of each canvas row (canvas_h x rect.w).
+    /// Fullscreen repeats each source row many times, so scaling once per
+    /// source row and then copying rows is far cheaper than scaling every
+    /// destination pixel.
+    row_cache: Vec<u32>,
+    gpu: Option<GpuPresenter>,
+    gpu_failed: bool,
+    shm: Option<X11Shm>,
+    shm_failed: bool,
 }
 
 impl Presenter {
@@ -146,6 +162,11 @@ impl Presenter {
             win_w: 0, win_h: 0, canvas_w: 0, canvas_h: 0,
             rect: ContentRect { x: 0, y: 0, w: 1, h: 1 },
             xs: Vec::new(), ys: Vec::new(),
+            row_cache: Vec::new(),
+            gpu: None,
+            gpu_failed: false,
+            shm: None,
+            shm_failed: false,
         }
     }
 
@@ -165,6 +186,7 @@ impl Presenter {
         self.ys = (0..self.rect.h)
             .map(|dy| (dy * canvas_h / self.rect.h.max(1)).min(canvas_h.saturating_sub(1)))
             .collect();
+        self.row_cache.resize(canvas_h * self.rect.w, 0);
     }
 
     fn present(&mut self, window: &mut Window, out: &mut Vec<u32>, canvas: &Canvas) {
@@ -174,23 +196,96 @@ impl Presenter {
             let (win_w, win_h) = window.get_size();
             self.prepare(win_w, win_h, canvas.w, canvas.h);
         }
-        let needed = self.win_w * self.win_h;
-        if out.len() != needed {
-            out.resize(needed, 0);
-        }
-        out.fill(0); // letterbox bars
         let rect = self.rect;
-        let cw = canvas.w;
-        let pix = &canvas.pix;
-        for dy in 0..rect.h {
-            let sy = self.ys[dy];
-            let src_row = sy * cw;
-            let dst_row = (rect.y + dy) * self.win_w + rect.x;
-            for dx in 0..rect.w {
-                out[dst_row + dx] = pix[src_row + self.xs[dx]];
+
+        // Best path: upload the small canvas as a texture and let the GPU
+        // stretch it to the window.  No per-pixel CPU work at all.
+        if !self.gpu_failed {
+            let gpu_ok = match self.gpu.as_mut() {
+                Some(g) => g.ensure_size(self.win_w, self.win_h),
+                None => {
+                    self.gpu = GpuPresenter::new(window, self.win_w, self.win_h);
+                    if self.gpu.is_none() {
+                        self.gpu_failed = true;
+                        false
+                    } else {
+                        true
+                    }
+                }
+            };
+            if gpu_ok {
+                if let Some(g) = self.gpu.as_ref() {
+                    g.present(
+                        &canvas.pix,
+                        canvas.w,
+                        canvas.h,
+                        (rect.x, rect.y, rect.w, rect.h),
+                    );
+                }
+                window.update();
+                return;
             }
         }
-        let _ = window.update_with_buffer(out, self.win_w, self.win_h);
+
+        let rw = rect.w;
+        let cw = canvas.w;
+
+        // Scale every source row once into the row cache.
+        let ch = canvas.h;
+        if self.row_cache.len() != ch * rw {
+            self.row_cache.resize(ch * rw, 0);
+        }
+        let xs = &self.xs;
+        for sy in 0..ch {
+            let src_row = &canvas.pix[sy * cw..sy * cw + cw];
+            let dst = &mut self.row_cache[sy * rw..(sy + 1) * rw];
+            for (d, &sx) in dst.iter_mut().zip(xs.iter()) {
+                *d = src_row[sx];
+            }
+        }
+
+        // Rebuild the MIT-SHM image if the window size changed.
+        if !self.shm_failed
+            && (self.shm.is_none()
+                || self.shm.as_ref().map_or(true, |s| s.w != self.win_w || s.h != self.win_h))
+        {
+            self.shm = X11Shm::new(window, self.win_w, self.win_h);
+            if self.shm.is_none() {
+                self.shm_failed = true;
+            }
+        }
+
+        if let Some(shm) = self.shm.as_mut() {
+            let stride = shm.stride();
+            let buf = shm.pixels();
+            let ys = &self.ys;
+            let cache = &self.row_cache;
+            for dy in 0..rect.h {
+                let sy = ys[dy];
+                let src = &cache[sy * rw..(sy + 1) * rw];
+                let start = (rect.y + dy) * stride + rect.x;
+                buf[start..start + rw].copy_from_slice(src);
+            }
+            shm.present();
+            window.update();
+        } else {
+            // Fallback: minifb's own present path (XPutImage / other backends).
+            let stride = self.win_w;
+            let needed = self.win_h * stride;
+            if out.len() != needed {
+                out.resize(needed, 0);
+            }
+            out.fill(0); // letterbox bars
+            let ys = &self.ys;
+            let cache = &self.row_cache;
+            for dy in 0..rect.h {
+                let sy = ys[dy];
+                let src = &cache[sy * rw..(sy + 1) * rw];
+                let start = (rect.y + dy) * stride + rect.x;
+                out[start..start + rw].copy_from_slice(src);
+            }
+            let _ = window.update_with_buffer(out, self.win_w, self.win_h);
+        }
     }
 }
 
@@ -253,7 +348,7 @@ fn read_raw(window: &Window, edges: &mut EdgeState, rect: &ContentRect, canvas_h
         Key::Up, Key::Down, Key::P, Key::S, Key::Key0, Key::Key1, Key::Key2,
         Key::Key3, Key::Key4, Key::Key5, Key::Key6, Key::Key7, Key::Key8, Key::Key9,
     ];
-    for k in [Key::A, Key::B, Key::C, Key::D, Key::E, Key::F, Key::G, Key::H, Key::I,
+    for k in [Key::A, Key::B, Key::C, Key::D, Key::E, Key::G, Key::H, Key::I,
               Key::J, Key::K, Key::L, Key::M, Key::N, Key::O, Key::P, Key::Q, Key::R,
               Key::S, Key::T, Key::U, Key::V, Key::W, Key::X, Key::Y, Key::Z] {
         all_keys.push(k);
@@ -271,6 +366,7 @@ fn read_raw(window: &Window, edges: &mut EdgeState, rect: &ContentRect, canvas_h
         escape_pressed: kp(Key::Escape),
         p_pressed: kp(Key::P),
         s_pressed: kp(Key::S),
+        f_pressed: kp(Key::F),
         enter_pressed: kp(Key::Enter) || kp(Key::NumPadEnter),
         backspace_pressed: kp(Key::Backspace),
         left_arrow: kd(Key::Left),
@@ -926,6 +1022,7 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
         let mut out: Vec<u32> = Vec::new();
         let mut presenter = Presenter::new();
         let mut mouse_grab = MouseGrab::new(&window);
+        let mut fullscreen = Fullscreen::new(&window);
         let mut cursor_hidden = false;
         let mut edges = EdgeState { left: false, right: false, ctrl: false };
 
@@ -964,6 +1061,14 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                 cursor_hidden = want_hidden;
             }
             let raw = read_raw(&window, &mut edges, &presenter.rect, canvas_h);
+
+            // F toggles fullscreen everywhere except while typing (checkpoint
+            // code entry, high-score name entry), where F is a text character.
+            if raw.f_pressed && !is_text_entry(&screen) {
+                if let Some(fs) = fullscreen.as_mut() {
+                    fs.toggle();
+                }
+            }
 
             let mut canvas = Canvas::new(W, canvas_h);
             let mut next: Option<Screen> = None;
@@ -1240,3 +1345,8 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
 }
 
 fn kp_raw(raw: &RawInput, ch: u8) -> bool { raw.text_keys.iter().any(|&c| c == ch) }
+
+fn is_text_entry(screen: &Screen) -> bool {
+    matches!(screen,
+        Screen::Menu { code_entry: true, .. } | Screen::NameEntry { .. })
+}

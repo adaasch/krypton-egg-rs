@@ -61,6 +61,7 @@ directly from `KE.RSC` at runtime.
 | `I` / click **INFO** | Original info pages |
 | `O`, `A` / click **ABOUT** | About this port |
 | `Space` | Checkpoint / cheat code entry |
+| `F` | Toggle fullscreen |
 | `Esc` / `X` | Quit |
 
 | In game | |
