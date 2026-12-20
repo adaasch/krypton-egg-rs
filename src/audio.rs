@@ -168,6 +168,20 @@ impl AudioSys {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn current_track(&self) -> Option<String> {
+        self.state.lock().ok().and_then(|st| st.current.clone())
+    }
+
+    /// True when the current track is a non-looping one and has reached its
+    /// end (used to switch from the level jingle to the gameplay loop).
+    pub fn music_finished(&self) -> bool {
+        self.state.lock().map(|st| match st.current.as_deref() {
+            Some(name) => st.tracks.get(name).map_or(false, |t| !t.looped && st.music_pos >= t.data.len()),
+            None => false,
+        }).unwrap_or(false)
+    }
+
     /// Play a one-shot SFX by its original 1-based KE_MAIN.DIG track id.
     pub fn play_sfx(&mut self, id: u16) {
         if id == 0 { return; }

@@ -1249,6 +1249,8 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
 
         let mut screen = Screen::Title { t: 0 };
         let mut frame: u64 = 0;
+        let mut game_jingle_level: Option<usize> = None;
+        let mut game_jingle_active = false;
         let mut cheat_horde = false;
         let mut cheat_boss = false;
         let mut start_boss6 = false;
@@ -1327,6 +1329,11 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                 }
             }
 
+            if !matches!(&screen, Screen::Game(_)) {
+                game_jingle_level = None;
+                game_jingle_active = false;
+            }
+
             let mut canvas = Canvas::new(W, canvas_h);
             let mut next: Option<Screen> = None;
 
@@ -1338,7 +1345,7 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                     c.clear(0);
                     c.draw_screen_top(&assets.scr_title);
                     canvas = c;
-                    if *t > 160 || raw.any_key || raw.left_pressed {
+                    if raw.any_key || raw.left_pressed {
                         next = Some(Screen::Menu { code_entry: false, code_buf: String::new(), msg: String::new(), msg_timer: 0 });
                         audio.play("menu");
                     }
@@ -1613,7 +1620,26 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                             }
                         }
                     }
-                    if game.paused { audio.play("pause"); } else { audio.play("go"); }
+                    // Level-start jingle (KE_LVL.DIG, 2 s one-shot) then the
+                    // looping gameplay track (KE_GO.DIG).  Plays whenever a new
+                    // normal level begins (game start or level change).
+                    if game_jingle_level != Some(game.level_index) {
+                        game_jingle_level = Some(game.level_index);
+                        game_jingle_active = true;
+                        audio.play("lvl");
+                    }
+                    if game.paused {
+                        audio.play("pause");
+                    } else if game_jingle_active {
+                        let still_jingle = audio.current_track().as_deref() == Some("lvl")
+                            && !audio.music_finished();
+                        if !still_jingle {
+                            game_jingle_active = false;
+                            audio.play("go");
+                        }
+                    } else {
+                        audio.play("go");
+                    }
                     let mut c = Canvas::new(W, 200);
                     c.clear(0);
                     game.draw(&mut c, &assets);
