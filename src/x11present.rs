@@ -281,7 +281,10 @@ mod imp {
     use minifb::Window;
 
     /// Unavailable outside Linux/X11: the caller falls back to minifb.
-    pub struct X11Shm;
+    pub struct X11Shm {
+        pub w: usize,
+        pub h: usize,
+    }
 
     impl X11Shm {
         pub fn new(_window: &Window, _width: usize, _height: usize) -> Option<Self> {
