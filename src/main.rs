@@ -1247,6 +1247,7 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
         let mut quit = false;
         let mut menu_ball_step: usize = 0;
         let mut was_menu = false;
+        let mut game_clock: Option<Instant> = None;
         let profile = std::env::var_os("KE_PROFILE").is_some();
         let mut prof_last = Instant::now();
         let mut prof_frames = 0u32;
@@ -1257,6 +1258,9 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
         while window.is_open() && !quit {
             frame += 1;
             let (win_w, win_h) = window.get_size();
+            if !matches!(screen, Screen::Game(_)) {
+                game_clock = None;
+            }
             let in_menu = matches!(screen, Screen::Menu { .. });
             if in_menu && !was_menu { menu_ball_step = 0; }
             was_menu = in_menu;
@@ -1566,6 +1570,13 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                     }
                 }
                 Screen::Game(game) => {
+                    let now = Instant::now();
+                    let dt_ms = match game_clock {
+                        Some(prev) => now.duration_since(prev).as_secs_f32() * 1000.0,
+                        None => 1000.0 / 70.0,
+                    };
+                    game_clock = Some(now);
+                    game.set_frame_dt_ms(dt_ms);
                     if raw.s_pressed {
                         let m = audio.muted();
                         audio.set_muted(!m);

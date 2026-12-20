@@ -52,6 +52,23 @@ impl Canvas {
             *c = (nr << 16) | (ng << 8) | nb;
         }
     }
+    /// Multiply every pixel channel by a 0..1 brightness factor. Used for
+    /// the boss screen palette fade-in and hit flash (FUN_210f8 / 1dfd0).
+    pub fn scale_pixels(&mut self, factor: f32) {
+        if factor >= 0.9999 {
+            return;
+        }
+        let f = factor.clamp(0.0, 1.0);
+        for c in self.pix.iter_mut() {
+            let r = ((*c >> 16) & 0xff) as f32;
+            let g = ((*c >> 8) & 0xff) as f32;
+            let b = (*c & 0xff) as f32;
+            let nr = (r * f) as u32;
+            let ng = (g * f) as u32;
+            let nb = (b * f) as u32;
+            *c = (nr << 16) | (ng << 8) | nb;
+        }
+    }
     pub fn draw_screen_top(&mut self, scr: &Screen) {
         let w = scr.w.min(self.w);
         let h = scr.h.min(self.h);
