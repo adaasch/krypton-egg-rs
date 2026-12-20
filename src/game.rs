@@ -811,9 +811,6 @@ impl Game {
             }
             return GameStatus::Continue;
         }
-        if self.phase == Phase::Boss && inp.escape_pressed {
-            return GameStatus::GameOver;
-        }
         self.frame += 1;
         if inp.mouse_valid {
             self.pointer_x = inp.mouse_x;
@@ -1028,11 +1025,17 @@ impl Game {
         if self.cag_timer > 0 {
             self.cag_timer -= 1;
             let mut target_x = self.racket_cx;
-            let mut best_y = -1.0f32;
+            // Original FUN_2ae30 stores the selected y in pixels (`di`) but
+            // compares the next ball's fixed-point 1/16 y directly against it
+            // (`cmp dx, di`), while pickups are compared in pixels. Emulate
+            // that mixed-unit selection rather than simply taking the lowest
+            // ball.
+            let mut best_y = 0i32;
             let mut found = false;
             for b in &self.balls {
-                if !b.glued && b.y > best_y {
-                    best_y = b.y;
+                let fixed_y = (b.y * 16.0).floor() as i32;
+                if !b.glued && fixed_y > best_y {
+                    best_y = fixed_y >> 4;
                     target_x = b.x.floor();
                     found = true;
                 }
@@ -1045,8 +1048,8 @@ impl Game {
             if scan_pickups {
                 for p in &self.pickups {
                     let excluded = matches!(p.spell, 1 | 3 | 4 | 9 | 11 | 14 | 18 | 22);
-                    if !excluded && p.y > best_y {
-                        best_y = p.y;
+                    if !excluded && p.y.floor() as i32 > best_y {
+                        best_y = p.y.floor() as i32;
                         target_x = p.x.floor();
                         found = true;
                     }
@@ -1464,6 +1467,12 @@ impl Game {
                 continue;
             }
             let mut b = self.balls[bi].clone();
+            // Original FUN_2baf0 clears the per-ball transparency flag at loop
+            // start (before movement) when the racket transpa flag is clear and
+            // the ball is already below y=0x980 (152 px).
+            if b.transpa && self.transpa_timer == 0 && b.y > 0x980 as f32 / 16.0 {
+                b.transpa = false;
+            }
             // Original moves once per frame in 1/16-px fixed point.
             b.x += b.vx;
             b.y += b.vy;
@@ -1473,12 +1482,6 @@ impl Game {
                b.y < 0.0 || b.y >= 0xdc1 as f32 / 16.0 {
                 self.balls.remove(bi);
                 continue;
-            }
-
-            // Once Transpa expires, balls below y=0x980 (152 px) immediately
-            // lose the bright-green/pass-through flag.
-            if b.transpa && self.transpa_timer == 0 && b.y > 0x980 as f32 / 16.0 {
-                b.transpa = false;
             }
 
             let (left, top, right, bottom) = self.ball_box(assets, &b);
@@ -1947,8 +1950,11 @@ impl Game {
                         }
                         self.random_brick_sound(bt);
                         self.hit_brick(assets, idx, false);
+                        // Original FUN_2cb00 continues scanning all covered
+                        // columns and removes the shot after the loop, so a
+                        // wide shot can hit multiple adjacent bricks.
                         consumed = true;
-                        break;
+                        continue;
                     }
                 }
             }
@@ -2019,7 +2025,7 @@ impl Game {
         // its own KESPLxx sound from KE_MAIN.DIG (id list read from each
         // FUN_0002dxxx prologue). Interrogation (21) recurses and plays only
         // the selected spell's sound.
-        if spell != 21 {
+        if spell != 21 && spell != 1 {
             self.sfx(SPELL_SFX[spell]);
         }
         match spell {
@@ -2030,6 +2036,8 @@ impl Game {
             }
             1 => { // Knife: removes a shield; with no shield/cage-down, kills racket
                 if self.cag_timer == 0 || self.shields > 0 {
+                    // Original FUN_2d7e8 plays SFX 0x1b only inside this guard.
+                    self.sfx(SPELL_SFX[1]);
                     self.shields -= 1;
                     if self.shields < 0 {
                         self.start_death();
@@ -2345,7 +2353,7 @@ impl Game {
         self.boss_head_sprite = 28;
         self.boss_prev_player_hp = 100;
         self.boss_prev_boss_hp = max_hp;
-        self.boss_end_timer = 0.0;
+        self.boss_end_timer = 3800.0; // original boss-screen init sets 0xed8
         self.boss_explode_timer = 0.0;
         self.boss_end_state = 0;
         self.boss_flash = 0;
@@ -2393,6 +2401,16 @@ impl Game {
         let x1 = b.x.floor() + sp.dx as f32;
         let y1 = b.y.floor() + sp.dy as f32;
         Rect { x1, y1, x2: x1 + sp.w as f32, y2: y1 + sp.h as f32 }
+    }
+
+    /// Owner-1 (boss projectile) vs player-ship collision in FUN_2a2c8 adds 8
+    /// to the bullet x before calling FUN_2153c (`add edx,8` at 0x2a51e):
+    /// the ship test box is therefore the normal full sprite rect shifted +8.
+    fn boss_bullet_ship_rect(b: &BossBullet, assets: &Assets) -> Rect {
+        let mut r = Self::boss_bullet_rect(b, assets);
+        r.x1 += 8.0;
+        r.x2 += 8.0;
+        r
     }
 
     fn spawn_boss_explosion(&mut self, x: f32, y: f32, vx: f32, vy: f32) {
@@ -2494,6 +2512,12 @@ impl Game {
                     return GameStatus::GameOver;
                 }
             }
+        }
+        // Original FUN_299b8 checks win (`b340 < 1 && boss_hp < 1`) before
+        // Escape; Escape during the fight/end sequence returns failure only
+        // while the end timer has not fallen below -1.
+        if inp.escape_pressed && self.boss_end_timer > -1.0 {
+            return GameStatus::GameOver;
         }
         GameStatus::Continue
     }
@@ -2647,7 +2671,8 @@ impl Game {
                     x2: px + 12.0,
                     y2: py + 13.0,
                 };
-                if Self::rects_overlap(&br, &ship) {
+                let ship_br = Self::boss_bullet_ship_rect(&b, assets);
+                if Self::rects_overlap(&ship_br, &ship) {
                     if self.player_hp > 0 {
                         self.player_hp -= b.damage;
                     }
@@ -4047,32 +4072,32 @@ mod tests {
             assert_eq!(bb.vy, vy);
         }
 
-        // Boss ship collision uses the original pointer (x=4, y):
-        // ship rect x = 8..16, y = pointer_y-12..+13.
-        let probe = BossBullet { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, owner: 1, damage: 10, frame: 0, timer: 4 };
-        let br0 = Game::boss_bullet_rect(&probe, &assets);
-        let midx = (br0.x1 + br0.x2) * 0.5;
-        let midy = (br0.y1 + br0.y2) * 0.5;
+        // Boss ship collision in FUN_2a2c8 shifts bullet x by +8 before
+        // FUN_2153c. With the test monster sprites (w=16, dx=-8), the ship
+        // test box is x = bullet_x+8-8 .. +16, against ship x 8..16.
+        let mk = |x: f32| BossBullet {
+            x, y: 80.0, vx: 0.0, vy: 0.0, owner: 1, damage: 10, frame: 0, timer: 4,
+        };
         g.boss_bullets.clear();
         g.boss_player_x = 200.0; // ignored: pointer x is locked to 4
         g.boss_player_y = 80.0;
         g.player_hp = 100;
-        g.boss_bullets.push(BossBullet {
-            x: 12.0 - midx, y: 80.0 + 1.0 - midy,
-            vx: 0.0, vy: 0.0, owner: 1, damage: 10, frame: 0, timer: 4,
-        });
+        g.boss_bullets.push(mk(10.0));
         g.update_boss_bullets(&assets);
-        assert_eq!(g.player_hp, 90, "boss bullet hits ship at x 8..16");
+        assert_eq!(g.player_hp, 90, "bullet x=10 overlaps ship after +8 shift");
         assert!(g.boss_bullets.is_empty());
         assert!(!g.effects.is_empty());
-        // A bullet far to the right (x=200) must not hit the fixed-x ship.
+        // x=-4: shifted rect -4..12 hits ship; unshifted rect -12..4 misses.
         g.player_hp = 100;
-        g.boss_bullets.push(BossBullet {
-            x: 200.0 - midx, y: 80.0 + 1.0 - midy,
-            vx: 0.0, vy: 0.0, owner: 1, damage: 10, frame: 0, timer: 4,
-        });
+        g.boss_bullets.push(mk(-4.0));
         g.update_boss_bullets(&assets);
-        assert_eq!(g.player_hp, 100, "ship hitbox stays at x 8..16");
+        assert_eq!(g.player_hp, 90, "shifted rect -4..12 overlaps ship 8..16");
+        assert!(g.boss_bullets.is_empty());
+        // x=20: shifted rect 20..36 misses ship; unshifted rect 12..28 would hit.
+        g.player_hp = 100;
+        g.boss_bullets.push(mk(20.0));
+        g.update_boss_bullets(&assets);
+        assert_eq!(g.player_hp, 100, "bullet x=20 misses after original +8 shift");
         assert_eq!(g.boss_bullets.len(), 1);
     }
 
@@ -4747,5 +4772,133 @@ mod tests {
         assert_eq!(h.level_index, 59, "boss 6 leads into the final normal level");
         assert_eq!(h.checkpoint, 5, "13fec computes 59/10 = 5");
         assert_eq!(h.generated_code.as_deref(), Some("BBDC"));
+    }
+
+    #[test]
+    fn non_heavy_shot_hits_all_covered_brick_columns() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        g.breakable = 2;
+        // Row 9 bricks are at y=96..103. Test shot sprite is 7x7 with dx=-2,
+        // dy=-4: full rect for (30,100) is x 28..33, y 96..101, covering
+        // columns 0 (x16..31) and 1 (x32..47) while centred on row 9.
+        let row = 9usize;
+        let idx0 = row * 18;
+        let idx1 = idx0 + 1;
+        g.cells[idx0].btype = 1;
+        g.cells[idx1].btype = 1;
+        g.score = 0;
+        g.highscore = 0;
+        g.score_exp = 0;
+        g.shots.push(Shot { x: 30.0, y: 100.0, vx: 0.0, vy: 0.0, kind: 0 });
+        g.update_shots(&assets);
+        assert_eq!(g.cells[idx0].btype, 0, "first covered column destroyed");
+        assert_eq!(g.cells[idx1].btype, 0, "second covered column also destroyed");
+        assert_eq!(g.score, 2);
+        assert_eq!(g.breakable, 0);
+        assert!(g.shots.is_empty(), "non-heavy shot removed after scanning all columns");
+    }
+
+    #[test]
+    fn cag_multiball_selection_matches_original_mixed_unit_compare() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        g.racket_cx = 160.0;
+        g.racket_cy = 188.0;
+        g.racket_prev_x = 160.0;
+        g.racket_prev2_x = 160.0;
+        g.cag_timer = 100;
+        // Original compares the next ball's fixed-point y against the previous
+        // selected pixel y (`cmp dx, di`): ball 1 selects y=100 px; ball 2's
+        // fixed y=90*16=1440 > 100, so ball 2 (x=280, higher on screen) wins.
+        g.balls.push(Ball {
+            x: 40.0, y: 100.0, vx: 0.0, vy: 0.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+        });
+        g.balls.push(Ball {
+            x: 280.0, y: 90.0, vx: 0.0, vy: 0.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+        });
+        g.update_racket(&assets, &GameInput::default());
+        assert_eq!(g.racket_cx, 168.0,
+            "mixed-unit compare selects the second ball at x=280, not lowest x=40");
+    }
+
+    #[test]
+    fn knife_sfx_only_plays_inside_original_guard() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        g.cag_timer = 100;
+        g.shields = 0;
+        g.death_anim = false;
+        g.drain_sfx();
+        g.apply_spell(&assets, 1, 1);
+        assert!(g.drain_sfx().is_empty(), "CAG-active blocked Knife must be silent");
+        assert_eq!(g.shields, 0);
+        assert!(!g.death_anim);
+
+        g.cag_timer = 0;
+        g.shields = 1;
+        g.apply_spell(&assets, 1, 1);
+        assert!(g.drain_sfx().iter().any(|&id| id == 27), "guarded Knife plays SFX 0x1b");
+        assert_eq!(g.shields, 0);
+        assert!(!g.death_anim);
+    }
+
+    #[test]
+    fn boss_escape_checked_after_frame_and_win_takes_priority() {
+        let assets = Assets::test_assets();
+        // Boss dies and its end timer expires on the same frame Escape is
+        // pressed: original checks win before Escape, so the win resolves.
+        let mut g = Game::new(&assets, 0, 5000);
+        g.level_index = 9;
+        g.debug_start_boss(&assets, 1);
+        g.boss_bullets.clear();
+        g.boss_hp = 0;
+        g.boss_prev_boss_hp = g.boss_max_hp;
+        g.boss_prev_player_hp = 100;
+        g.player_hp = 100;
+        g.boss_end_state = 1;
+        g.boss_end_timer = 0.5;
+        g.boss_explode_timer = 1000.0;
+        g.boss_fade = 0.0;
+        let mut inp = GameInput::default();
+        inp.escape_pressed = true;
+        let st = g.update_with_dt(&assets, &inp, 100.0);
+        assert_eq!(st, GameStatus::Continue, "win beats Escape on final timer frame");
+        assert_eq!(g.phase as i32, Phase::Normal as i32);
+        assert_eq!(g.level_index, 10);
+        assert_eq!(g.generated_code.as_deref(), Some("ABD8"));
+
+        // Escape during the fight returns failure after the frame updates.
+        let mut g2 = Game::new(&assets, 0, 5000);
+        g2.debug_start_boss(&assets, 1);
+        g2.boss_bullets.clear();
+        g2.boss_spacing_timer = 7;
+        let mut inp2 = GameInput::default();
+        inp2.escape_pressed = true;
+        let st2 = g2.update_with_dt(&assets, &inp2, 10.0);
+        assert_eq!(st2, GameStatus::GameOver);
+        assert!((g2.boss_end_timer - 3800.0).abs() < 0.01,
+            "no end state: original 3800 ms init timer untouched by Escape check");
+    }
+
+    #[test]
+    fn transpa_cutoff_checked_before_ball_movement() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        g.transpa_timer = 0;
+        g.balls.push(Ball {
+            x: 100.0, y: 151.5, vx: 0.0, vy: 1.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: true, hit_count: 0,
+        });
+        let inp = GameInput::default();
+        g.update_balls(&assets, &inp);
+        assert_eq!(g.balls[0].y, 152.5);
+        assert!(g.balls[0].transpa,
+            "pre-move y<=152 keeps transpa flag for this frame");
+        g.update_balls(&assets, &inp);
+        assert_eq!(g.balls[0].y, 153.5);
+        assert!(!g.balls[0].transpa, "pre-move y>152 clears flag before moving");
     }
 }

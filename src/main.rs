@@ -1760,4 +1760,21 @@ mod tests {
         assert!(canvas2.pix.iter().all(|&p| p == 0),
             "cursor outside the 240-line canvas is not drawn");
     }
+
+    #[test]
+    fn make_game_checkpoint6_starts_hidden_boss6() {
+        if std::env::var_os("KE_LEVEL").is_some()
+            || std::env::var_os("KE_BOSS").is_some()
+            || std::env::var_os("KE_HORDE").is_some()
+        {
+            return; // debug env overrides intentionally supersede code starts
+        }
+        let assets = Assets::test_assets();
+        let mut g = make_game(&assets, 59, 4, false, false, true, 0);
+        let mut inp = GameInput::default();
+        inp.escape_pressed = true;
+        let st = g.update(&assets, &inp);
+        assert_eq!(st, GameStatus::GameOver,
+            "checkpoint-6 start must be an active boss fight, not normal level 60");
+    }
 }
