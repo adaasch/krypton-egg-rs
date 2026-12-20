@@ -191,7 +191,6 @@ impl Assets {
 
         // --- palettes
         let pal_play = palette_resource(&rsc, "KE_PLAY.PAL")?;
-        let pal_monst = palette_resource(&rsc, "KE_MONST.PAL")?;
         let pal_score = palette_resource(&rsc, "KE_SCORE.PAL")?;
         let pal_infos = palette_resource(&rsc, "KE_INFOS.PAL")?;
         let pal_end = palette_resource(&rsc, "KE_END.PAL")?;
@@ -209,6 +208,10 @@ impl Assets {
         let monst_gif = decode_gif(rsc.get("KE_MONST.GIF")?)?;
         let monst_colors = expand_raw_palette(&monst_gif.palette);
         let scr_monst = Screen::from_gif(&monst_gif, &monst_colors)?;
+        // Boss-screen sprites (KE_MONST.BOB) are drawn with the screen's own
+        // palette, so they match the green/pink monster art of KE_MONST.GIF
+        // (KE_MONST.PAL is a red-ramp palette not used by the boss screen).
+        let pal_monst = Palette::from_colors(monst_colors);
 
         let title_gif = decode_gif(rsc.get("KE_TIT.GIF")?)?;
         let title_colors = expand_raw_palette(&title_gif.palette);

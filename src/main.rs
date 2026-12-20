@@ -8,6 +8,7 @@ mod mousegrab;
 mod render;
 mod rsc;
 mod tables;
+mod x11meta;
 mod x11present;
 
 use assets::Assets;
@@ -15,9 +16,10 @@ use audio::AudioSys;
 use fullscreen::Fullscreen;
 use glpresent::GpuPresenter;
 use game::{Game, GameInput, GameStatus};
-use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
+use minifb::{Icon, Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use mousegrab::MouseGrab;
 use render::{draw_text, measure_line, Canvas, TextCfg, W};
+use x11meta::set_wm_class;
 use x11present::X11Shm;
 use std::fs;
 use std::io::Write;
@@ -816,6 +818,81 @@ enum Screen {
     NameEntry { name: String, score: u32 },
 }
 
+/// Build the window icon at runtime from the game's own assets (KE.RSC):
+/// the boss-head sprite (KE_MONST.BOB #27) inside a gold pill frame like the
+/// menu buttons, coloured with the KE_MONST.GIF screen palette (green face,
+/// pink mouth) as the game's boss screen renders it.
+fn make_window_icon(assets: &Assets) -> Vec<u64> {
+    const N: usize = 128;
+    fn in_round_rect(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> bool {
+        if px < x0 || px >= x1 || py < y0 || py >= y1 {
+            return false;
+        }
+        let cx = px.clamp(x0 + r, x1 - r);
+        let cy = py.clamp(y0 + r, y1 - r);
+        (px - cx) * (px - cx) + (py - cy) * (py - cy) <= r * r
+    }
+
+    let mut canvas = vec![0u32; N * N]; // 0xAARRGGBB, 0 = transparent
+    for y in 0..N {
+        for x in 0..N {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            if in_round_rect(px, py, 0.0, 0.0, N as f32, N as f32, 20.0) {
+                canvas[y * N + x] = 0xFFFF_CB00; // gold pill border
+            }
+            if in_round_rect(px, py, 5.0, 5.0, (N - 5) as f32, (N - 5) as f32, 15.0) {
+                let t = (1.0 - (py - 64.0).abs() / 64.0).clamp(0.0, 1.0);
+                let r = (4.0 + 14.0 * t) as u32;
+                let g = (4.0 + 10.0 * t) as u32;
+                let b = (10.0 + 28.0 * t) as u32;
+                canvas[y * N + x] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+
+    if let Some(sp) = assets.monst.get(27) {
+        let sc = 3usize;
+        let w = sp.w as usize;
+        let h = sp.h as usize;
+        let x0 = (N - w * sc) / 2;
+        let y0 = (N - h * sc) / 2;
+        for sy in 0..h {
+            for sx in 0..w {
+                let v = sp.pix[sy * w + sx];
+                if v == 0xFFFF {
+                    continue;
+                }
+                let rgb = assets.pal_monst.colors[(v as usize) & 0xff] & 0x00FF_FFFF;
+                for dy in 0..sc {
+                    for dx in 0..sc {
+                        let x = x0 + sx * sc + dx;
+                        let y = y0 + sy * sc + dy;
+                        if x < N && y < N {
+                            canvas[y * N + x] = 0xFF00_0000 | rgb;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let sizes = [128usize, 64, 48, 32, 16];
+    let mut out: Vec<u64> = Vec::new();
+    for &size in &sizes {
+        out.push(size as u64);
+        out.push(size as u64);
+        for y in 0..size {
+            let sy = y * N / size;
+            for x in 0..size {
+                let sx = x * N / size;
+                out.push(canvas[sy * N + sx] as u64);
+            }
+        }
+    }
+    out
+}
+
 fn create_window() -> Window {
     let opts = WindowOptions { resize: true, ..WindowOptions::default() };
     #[cfg(target_os = "linux")]
@@ -1018,6 +1095,9 @@ fn run() -> Result<(), String> {
 fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: Vec<HighScore>) -> Result<(), String> {
 
         let mut window = create_window();
+        let icon = make_window_icon(&assets);
+        window.set_icon(Icon::Buffer(icon.as_ptr(), icon.len() as u32));
+        set_wm_class(&window, "krypton-egg", "krypton-egg");
         window.set_target_fps(70);
         let mut out: Vec<u32> = Vec::new();
         let mut presenter = Presenter::new();
