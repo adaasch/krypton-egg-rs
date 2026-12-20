@@ -567,7 +567,7 @@ impl Game {
     /// Original paddle collision rectangle: FUN_21308 with the racket sprite,
     /// then x1+=2, x2-=2, y1+=3 and y2 forced to old_y1+13 (13-pixel box).
     fn paddle_rect(&self, assets: &Assets) -> Rect {
-        let num = (9 + self.racket_size.clamp(0, 12)) as usize;
+        let num = self.racket_sprite_at_size(self.racket_size.clamp(0, 12) as usize);
         let sp = assets.rack.get(num).unwrap();
         let top = self.racket_cy + sp.dy as f32;
         Rect {
@@ -608,12 +608,12 @@ impl Game {
     }
 
     fn racket_full_rect(&self, assets: &Assets) -> Rect {
-        let sp = assets.rack.get((9 + self.racket_size.clamp(0, 12)) as usize).unwrap();
+        let sp = assets.rack.get(self.racket_sprite_at_size(self.racket_size.clamp(0, 12) as usize)).unwrap();
         Self::full_sprite_rect(sp, self.racket_cx, self.racket_cy)
     }
 
     fn racket_hit_rect(&self, assets: &Assets) -> Rect {
-        let sp = assets.rack.get((9 + self.racket_size.clamp(0, 12)) as usize).unwrap();
+        let sp = assets.rack.get(self.racket_sprite_at_size(self.racket_size.clamp(0, 12) as usize)).unwrap();
         Self::hit_sprite_rect(sp, self.racket_cx, self.racket_cy)
     }
 
@@ -638,6 +638,27 @@ impl Game {
 
     fn shot_sprite_idx(kind: usize) -> usize {
         match kind { 0 => 32, 1 => 33, _ => 34 }
+    }
+
+    /// Racket sprite for a given size index.  While a weapon is equipped the
+    /// original game uses the armed racket skins (KE_RACK.BOB sprites 22..28,
+    /// table at 0x48df0: two size steps per sprite), otherwise sprites 9..21
+    /// (table at 0x48d9c).
+    fn racket_sprite_at_size(&self, sz: usize) -> usize {
+        let sz = sz.min(12);
+        if self.weapon.is_some() {
+            match sz {
+                0 | 1 => 22,
+                2 | 3 => 23,
+                4 | 5 => 24,
+                6 | 7 => 25,
+                8 | 9 => 26,
+                10 | 11 => 27,
+                _ => 28,
+            }
+        } else {
+            9 + sz
+        }
     }
 
     fn shot_rect(&self, assets: &Assets, s: &Shot) -> Rect {
@@ -2655,7 +2676,7 @@ impl Game {
         if self.death_anim {
             if self.death_step <= 11 {
                 let sz = (12i32 - self.death_step as i32).clamp(0, 12) as usize;
-                canvas.draw_sprite(&assets.rack, 9 + sz, ax, ay, &assets.pal_play);
+                canvas.draw_sprite(&assets.rack, self.racket_sprite_at_size(sz), ax, ay, &assets.pal_play);
             } else {
                 let idx = (self.death_step - 12).min(5) as usize;
                 let spn = 6 - idx; // original 0x48eec table: 6,5,4,3,2,1
@@ -2681,10 +2702,10 @@ impl Game {
                     canvas.draw_sprite(&assets.rack, spn, ax, ay, &assets.pal_play);
                 } else {
                     let sz = (self.racket_spawn_step - 8).min(12) as usize;
-                    canvas.draw_sprite(&assets.rack, 9 + sz, ax, ay, &assets.pal_play);
+                    canvas.draw_sprite(&assets.rack, self.racket_sprite_at_size(sz), ax, ay, &assets.pal_play);
                 }
             } else {
-                let num = (9 + self.racket_size.clamp(0, 12)) as usize;
+                let num = self.racket_sprite_at_size(self.racket_size.clamp(0, 12) as usize);
                 canvas.draw_sprite(&assets.rack, num, ax, ay, &assets.pal_play);
             }
             // Glue overlay (original low flag 0x40, table 0x48e98, rack sprites
