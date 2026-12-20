@@ -773,13 +773,18 @@ impl Game {
             self.frame_dt_ms = dt_ms.clamp(1.0, 1000.0);
         }
         if self.paused {
-            if inp.p_pressed || inp.space_pressed || inp.escape_pressed {
+            // Original pause screen resumes on mouse L/R, joystick buttons,
+            // Space, Ctrl, Escape or P; arrows do not resume it.
+            if inp.p_pressed || inp.space_pressed || inp.escape_pressed
+                || inp.left_pressed || inp.right_pressed || inp.ctrl_pressed
+            {
                 self.paused = false;
             }
             return GameStatus::Continue;
         }
-        let any_glued = self.balls.iter().any(|b| b.glued);
-        if inp.p_pressed || (inp.space_pressed && !any_glued) {
+        // Original FUN_21edc pauses only on key 0x50 ('P'); Space is the
+        // glued-ball release / boss fire key and must not pause normal play.
+        if inp.p_pressed {
             self.paused = true;
             return GameStatus::Continue;
         }
@@ -1032,14 +1037,19 @@ impl Game {
                     found = true;
                 }
             }
-            // Original also considers falling pickups, skipping the negative
-            // spells {1,3,4,9,11,14,18,22}.
-            for p in &self.pickups {
-                let excluded = matches!(p.spell, 1 | 3 | 4 | 9 | 11 | 14 | 18 | 22);
-                if !excluded && p.y > best_y {
-                    best_y = p.y;
-                    target_x = p.x.floor();
-                    found = true;
+            // Original FUN_2ae30 only scans pickups when the first ball's vy
+            // is negative (DAT_4acd4[3] < 0); the ball scan above is always
+            // performed. If no balls exist the original reads stale memory;
+            // Rust conservatively skips the pickup scan in that rare case.
+            let scan_pickups = self.balls.first().map_or(false, |b| b.vy < 0.0);
+            if scan_pickups {
+                for p in &self.pickups {
+                    let excluded = matches!(p.spell, 1 | 3 | 4 | 9 | 11 | 14 | 18 | 22);
+                    if !excluded && p.y > best_y {
+                        best_y = p.y;
+                        target_x = p.x.floor();
+                        found = true;
+                    }
                 }
             }
             if found {
@@ -2810,15 +2820,31 @@ impl Game {
     }
 
     // ------------------------------------------------------------ drawing
+    fn bulb_dim_factor(&self) -> u16 {
+        // Original FUN_2da4c calls FUN_210f8(pal, 0xffffff40, 7): the signed
+        // -192 becomes 63 after adding 255, i.e. brightness factor 63/256
+        // while the timer is >= 0x80. During the final 0x80 frames FUN_2ae30
+        // calls palette fade with -(timer), giving factor (255 - timer)/256;
+        // expiry (timer < 1) restores the full palette.
+        if self.bulb_timer <= 0 {
+            256
+        } else if self.bulb_timer < 0x80 {
+            (255 - self.bulb_timer).clamp(1, 255) as u16
+        } else {
+            63
+        }
+    }
+
     pub fn draw(&self, canvas: &mut Canvas, assets: &Assets) {
-        canvas.dim = self.bulb_timer > 0;
+        canvas.dim = self.bulb_dim_factor();
         if self.intro_stage > 0 {
             self.draw_intro(canvas, assets);
-            canvas.dim = false;
+            canvas.dim = 256;
             return;
         }
         if self.phase == Phase::Boss {
             self.draw_boss(canvas, assets);
+            canvas.dim = 256;
             return;
         }
         self.draw_playfield_bg(canvas, assets);
@@ -2839,7 +2865,7 @@ impl Game {
         self.draw_effects(canvas, assets);
         self.draw_enemies(canvas, assets);
         if self.paused {
-            canvas.dim = false;
+            canvas.dim = 256;
             // draw PAUSE big word sprite 59 from KE_FONT.BOB centered
             if let Some(sp) = assets.font.get(59) {
                 let x = (W as i32 - sp.w as i32) / 2;
@@ -2847,7 +2873,7 @@ impl Game {
                 canvas.draw_sprite_raw(&assets.font, 59, x, y, &assets.pal_play);
             }
         }
-        canvas.dim = false;
+        canvas.dim = 256;
     }
 
     fn intro_pos(a: i16, b: i16, dur: u16, frame: u16) -> i32 {
@@ -3152,6 +3178,9 @@ impl Game {
         canvas.draw_sprite(&assets.monst, self.boss_head_sprite, 246, 70, &assets.pal_monst);
         // projectiles
         for b in &self.boss_bullets {
+            // Original FUN_2a2c8 queues survives before FUN_2a018 spawns new
+            // player shots, so a player shot is first drawn on its next frame.
+            if !Self::boss_bullet_drawn(b) { continue; }
             let sidx = if b.owner == 0 {
                 if b.frame % 2 == 0 { 23 } else { 24 }
             } else {
@@ -3192,6 +3221,13 @@ impl Game {
             1.0
         };
         canvas.scale_pixels(fade * flash);
+    }
+
+    fn boss_bullet_drawn(b: &BossBullet) -> bool {
+        // Timer starts at 5 in spawn_boss_bullet; owner-0 bullets are spawned
+        // by update_boss_player after update_boss_bullets, so timer == 5 means
+        // it was created this frame and was not in the original draw queue.
+        !(b.owner == 0 && b.timer == 5)
     }
 
 }
@@ -3975,6 +4011,9 @@ mod tests {
         assert_eq!((b.x, b.y), (4.0, 77.0), "heavy shot spawns at pointer (4, y), no recoil");
         assert_eq!((b.vx, b.vy), (4.0, 0.0));
         assert_eq!(g.boss_fire_cool, true);
+        assert_eq!(b.timer, 5);
+        assert!(!Game::boss_bullet_drawn(b),
+            "new player shot waits one frame before entering original draw queue");
 
         // Next frame: old player bullet moves (player fires after the
         // projectile update), cooldown clears without firing because the
@@ -3985,6 +4024,8 @@ mod tests {
         let _ = g.update(&assets, &inp);
         assert_eq!(g.boss_bullets.len(), 1);
         assert_eq!(g.boss_bullets[0].x, 8.0, "player shot moves only on later frames");
+        assert_eq!(g.boss_bullets[0].timer, 4);
+        assert!(Game::boss_bullet_drawn(&g.boss_bullets[0]));
         assert!(!g.boss_fire_cool);
 
         // Light double shot: damage 1, vx 6, vy +1.5 / -1.5, recoil -4.
@@ -4407,6 +4448,12 @@ mod tests {
         g.balls.clear();
         g.pickups.clear();
         g.enemies.clear();
+        // Pickup scanning in FUN_2ae30 requires the first ball to move up;
+        // keep a high ball with vy < 0 so the lower pickup wins the target.
+        g.balls.push(Ball {
+            x: 160.0, y: 50.0, vx: 0.0, vy: -1.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+        });
         g.racket_cx = 160.0;
         g.racket_cy = 188.0;
         g.racket_prev_x = 160.0;
@@ -4421,6 +4468,8 @@ mod tests {
         // Excluded-only pickup is ignored (racket does not chase it).
         g.pickups.clear();
         g.spawn_pickup(&assets, 1, 1, 220.0, 170.0);
+        g.balls[0].x = 160.0;
+        g.balls[0].vy = -1.0;
         g.cag_timer = 100;
         g.racket_cx = 160.0;
         g.racket_prev_x = 160.0;
@@ -4428,6 +4477,7 @@ mod tests {
         assert_eq!(g.racket_cx, 160.0);
         // CAG still tracks on the frame its timer hits zero.
         g.pickups.clear();
+        g.balls.clear();
         g.balls.push(Ball {
             x: 140.0, y: 100.0, vx: 0.0, vy: 0.0,
             size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
@@ -4524,6 +4574,87 @@ mod tests {
         assert_eq!(st2, GameStatus::GameOver);
         assert_eq!(g.lives, -1);
         assert!(!g.death_anim);
+    }
+
+    #[test]
+    fn pause_key_semantics_match_original() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        g.breakable = 1;
+        g.balls.push(Ball {
+            x: 100.0, y: 50.0, vx: 0.0, vy: 0.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+        });
+        // Space is the glued-ball release key, not a pause key.
+        let mut inp = GameInput::default();
+        inp.space_pressed = true;
+        let _ = g.update(&assets, &inp);
+        assert!(!g.paused, "Space must not pause normal gameplay");
+        // P pauses.
+        inp = GameInput::default();
+        inp.p_pressed = true;
+        let _ = g.update(&assets, &inp);
+        assert!(g.paused);
+        // Pause screen resumes on any of the original resume inputs.
+        inp = GameInput::default();
+        inp.space_pressed = true;
+        let _ = g.update(&assets, &inp);
+        assert!(!g.paused, "Space resumes the pause screen");
+        inp = GameInput::default();
+        inp.p_pressed = true;
+        let _ = g.update(&assets, &inp);
+        assert!(g.paused);
+        inp = GameInput::default();
+        inp.left_pressed = true;
+        let _ = g.update(&assets, &inp);
+        assert!(!g.paused, "left mouse click resumes the pause screen");
+    }
+
+    #[test]
+    fn cag_pickup_scan_requires_first_ball_moving_up() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        g.cag_timer = 100;
+        g.balls.push(Ball {
+            x: 40.0, y: 100.0, vx: 0.0, vy: 1.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+        });
+        // Allowed pickup (Extender) is lower than the ball. With first ball
+        // vy >= 0 the original skips the pickup scan and targets the ball.
+        g.spawn_pickup(&assets, 0, 1, 280.0, 110.0);
+        let inp = GameInput::default();
+        g.update_racket(&assets, &inp);
+        assert_eq!(g.racket_cx, 152.0, "targeted ball at x=40, not pickup at x=280");
+        // First ball moving up enables the pickup scan; pickup y=110 wins.
+        g.racket_cx = 160.0;
+        g.balls[0].vy = -1.0;
+        g.update_racket(&assets, &inp);
+        assert_eq!(g.racket_cx, 168.0, "pickup below the ball is targeted when vy < 0");
+    }
+
+    #[test]
+    fn bulb_palette_fade_matches_original_factor_ramp() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        assert_eq!(g.bulb_dim_factor(), 256);
+        g.apply_spell(&assets, 9, 1);
+        assert_eq!(g.bulb_timer, 128);
+        assert_eq!(g.bulb_dim_factor(), 63, "activation dims to 63/256");
+        g.bulb_timer = 127;
+        assert_eq!(g.bulb_dim_factor(), 128, "fade starts at 128/256");
+        g.bulb_timer = 1;
+        assert_eq!(g.bulb_dim_factor(), 254);
+        g.bulb_timer = 0;
+        assert_eq!(g.bulb_dim_factor(), 256);
+
+        let mut c = Canvas::new(2, 1);
+        assert_eq!(c.dim, 256);
+        c.dim = 63;
+        c.set(0, 0, 0xffffff);
+        assert_eq!(c.pix[0], 0x3e3e3e);
+        c.dim = 128;
+        c.set(1, 0, 0xffffff);
+        assert_eq!(c.pix[1], 0x7f7f7f);
     }
 
     #[test]
