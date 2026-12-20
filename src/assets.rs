@@ -21,14 +21,15 @@ impl Palette {
     }
 
     #[inline]
-    pub fn color_dim(&self, idx: u16, dim: bool) -> u32 {
+    pub fn color_dim(&self, idx: u16, dim: u16) -> u32 {
         let c = self.colors[idx as usize & 0xff];
-        if !dim {
+        if dim >= 256 {
             return c;
         }
-        let r = ((c >> 16) & 0xff) / 3;
-        let g = ((c >> 8) & 0xff) / 3;
-        let b = (c & 0xff) / 3;
+        let d = dim as u32;
+        let r = (((c >> 16) & 0xff) * d) >> 8;
+        let g = (((c >> 8) & 0xff) * d) >> 8;
+        let b = ((c & 0xff) * d) >> 8;
         (r << 16) | (g << 8) | b
     }
 }

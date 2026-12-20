@@ -19,6 +19,10 @@ mod imp {
     const OFF_Y: usize = 68;
     const OFF_BUTTON: usize = 84;
 
+    fn debug_mouse() -> bool {
+        std::env::var_os("KE_DEBUG_MOUSE").is_some()
+    }
+
     pub(super) fn parse_button_press(ev: &[u8; 192]) -> Option<(u64, u32, i32, i32)> {
         let type_ = i32::from_ne_bytes([ev[0], ev[1], ev[2], ev[3]]);
         if type_ != BUTTON_PRESS {
@@ -70,13 +74,18 @@ mod imp {
     impl MouseGrab {
         pub fn new(window: &Window) -> Option<Self> {
             if std::env::var_os("DISPLAY").is_none() {
+                if debug_mouse() { eprintln!("[mouse] new: DISPLAY unset"); }
                 return None;
             }
             let window_xid = match window.window_handle().ok()?.as_raw() {
                 RawWindowHandle::Xlib(h) => h.window,
-                _ => return None,
+                other => {
+                    if debug_mouse() { eprintln!("[mouse] new: unsupported handle {other:?}"); }
+                    return None;
+                }
             };
             if window_xid == 0 {
+                if debug_mouse() { eprintln!("[mouse] new: zero xid"); }
                 return None;
             }
             unsafe {
@@ -96,12 +105,17 @@ mod imp {
 
                 let display = open_display(std::ptr::null());
                 if display.is_null() {
+                    if debug_mouse() { eprintln!("[mouse] new: XOpenDisplay failed"); }
                     return None;
                 }
                 let root = default_root(display);
                 if root == 0 {
+                    if debug_mouse() { eprintln!("[mouse] new: root=0"); }
                     (close_display)(display);
                     return None;
+                }
+                if debug_mouse() {
+                    eprintln!("[mouse] new: ok xid={window_xid:#x} root={root:#x} display={display:?}");
                 }
                 flush(display);
                 Some(Self {
@@ -126,6 +140,9 @@ mod imp {
                         1, 1, // GrabModeAsync pointer/keyboard
                         self.window, 0, 0,
                     );
+                    if debug_mouse() {
+                        eprintln!("[mouse] XGrabPointer -> {r}");
+                    }
                     if r == 0 {
                         self.grabbed = true;
                         (self.flush)(self.display);
@@ -154,7 +171,14 @@ mod imp {
                 while (self.pending)(self.display) > 0 {
                     let mut ev = [0u8; 192];
                     (self.next_event)(self.display, ev.as_mut_ptr() as *mut c_void);
+                    if debug_mouse() {
+                        let ty = i32::from_ne_bytes([ev[0], ev[1], ev[2], ev[3]]);
+                        eprintln!("[mouse] event type={ty}");
+                    }
                     if let Some((win, button, x, y)) = parse_button_press(&ev) {
+                        if debug_mouse() {
+                            eprintln!("[mouse] press win={win:#x} button={button} x={x} y={y} self={:#x}", self.window);
+                        }
                         if button != 1 && button != 3 {
                             continue;
                         }

@@ -6,27 +6,33 @@ pub struct Canvas {
     pub w: usize,
     pub h: usize,
     pub pix: Vec<u32>,
-    pub dim: bool,
+    /// Palette brightness numerator: 256 = full brightness, 0..=255 scales
+    /// every palette color like original FUN_210f8 (channel * dim >> 8).
+    pub dim: u16,
 }
 
 impl Canvas {
     pub fn new(w: usize, h: usize) -> Self {
-        Canvas { w, h, pix: vec![0; w * h], dim: false }
+        Canvas { w, h, pix: vec![0; w * h], dim: 256 }
     }
     pub fn clear(&mut self, color: u32) {
         self.pix.fill(color);
     }
     #[inline]
-    fn darken(c: u32) -> u32 {
-        let r = ((c >> 16) & 0xff) / 3;
-        let g = ((c >> 8) & 0xff) / 3;
-        let b = (c & 0xff) / 3;
+    fn scale_color(c: u32, dim: u16) -> u32 {
+        if dim >= 256 {
+            return c;
+        }
+        let d = dim as u32;
+        let r = (((c >> 16) & 0xff) * d) >> 8;
+        let g = (((c >> 8) & 0xff) * d) >> 8;
+        let b = ((c & 0xff) * d) >> 8;
         (r << 16) | (g << 8) | b
     }
     #[inline]
     pub fn set(&mut self, x: usize, y: usize, color: u32) {
         if x < self.w && y < self.h {
-            self.pix[y * self.w + x] = if self.dim { Self::darken(color) } else { color };
+            self.pix[y * self.w + x] = Self::scale_color(color, self.dim);
         }
     }
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
@@ -52,13 +58,30 @@ impl Canvas {
             *c = (nr << 16) | (ng << 8) | nb;
         }
     }
+    /// Multiply every pixel channel by a 0..1 brightness factor. Used for
+    /// the boss screen palette fade-in and hit flash (FUN_210f8 / 1dfd0).
+    pub fn scale_pixels(&mut self, factor: f32) {
+        if factor >= 0.9999 {
+            return;
+        }
+        let f = factor.clamp(0.0, 1.0);
+        for c in self.pix.iter_mut() {
+            let r = ((*c >> 16) & 0xff) as f32;
+            let g = ((*c >> 8) & 0xff) as f32;
+            let b = (*c & 0xff) as f32;
+            let nr = (r * f) as u32;
+            let ng = (g * f) as u32;
+            let nb = (b * f) as u32;
+            *c = (nr << 16) | (ng << 8) | nb;
+        }
+    }
     pub fn draw_screen_top(&mut self, scr: &Screen) {
         let w = scr.w.min(self.w);
         let h = scr.h.min(self.h);
         for y in 0..h {
             for x in 0..w {
                 let c = scr.pix[y * scr.w + x];
-                self.pix[y * self.w + x] = if self.dim { Self::darken(c) } else { c };
+                self.pix[y * self.w + x] = Self::scale_color(c, self.dim);
             }
         }
     }

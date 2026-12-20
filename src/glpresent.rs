@@ -125,6 +125,9 @@ void main() {
     type FTexImage2D = unsafe extern "C" fn(
         u32, i32, i32, i32, i32, i32, u32, u32, *const c_void,
     );
+    type FTexSubImage2D = unsafe extern "C" fn(
+        u32, i32, i32, i32, i32, i32, u32, u32, *const c_void,
+    );
     type FGenBuffers = unsafe extern "C" fn(i32, *mut u32);
     type FBindBuffer = unsafe extern "C" fn(u32, u32);
     type FBufferData = unsafe extern "C" fn(u32, isize, *const c_void, u32);
@@ -157,11 +160,14 @@ void main() {
         gl_use_program: FUseProgram,
         gl_bind_texture: FBindTexture,
         gl_tex_image_2d: FTexImage2D,
+        gl_tex_sub_image_2d: FTexSubImage2D,
         gl_uniform_4f: FUniform4f,
         gl_draw_arrays: FDrawArrays,
         program: u32,
         texture: u32,
         rect_loc: i32,
+        tex_w: usize,
+        tex_h: usize,
     }
 
     unsafe fn load_sym<T: Copy>(lib: &Library, name: &[u8]) -> Option<T> {
@@ -231,6 +237,8 @@ void main() {
                 let gl_bind_texture: FBindTexture = load_sym(&libgles, b"glBindTexture\0")?;
                 let gl_tex_parameteri: FTexParameteri = load_sym(&libgles, b"glTexParameteri\0")?;
                 let gl_tex_image_2d: FTexImage2D = load_sym(&libgles, b"glTexImage2D\0")?;
+                let gl_tex_sub_image_2d: FTexSubImage2D =
+                    load_sym(&libgles, b"glTexSubImage2D\0")?;
                 let gl_gen_buffers: FGenBuffers = load_sym(&libgles, b"glGenBuffers\0")?;
                 let gl_bind_buffer: FBindBuffer = load_sym(&libgles, b"glBindBuffer\0")?;
                 let gl_buffer_data: FBufferData = load_sym(&libgles, b"glBufferData\0")?;
@@ -424,11 +432,14 @@ void main() {
                     gl_use_program,
                     gl_bind_texture,
                     gl_tex_image_2d,
+                    gl_tex_sub_image_2d,
                     gl_uniform_4f,
                     gl_draw_arrays,
                     program,
                     texture,
                     rect_loc,
+                    tex_w: 0,
+                    tex_h: 0,
                 })
             }
         }
@@ -475,7 +486,7 @@ void main() {
         }
 
         /// Upload the canvas as a texture and draw it letterboxed 4:3.
-        pub fn present(&self, canvas: &[u32], canvas_w: usize, canvas_h: usize, rect: (usize, usize, usize, usize)) {
+        pub fn present(&mut self, canvas: &[u32], canvas_w: usize, canvas_h: usize, rect: (usize, usize, usize, usize)) {
             let (rx, ry, rw, rh) = rect;
             let (win_w, win_h) = (self.w, self.h);
             unsafe {
@@ -484,17 +495,36 @@ void main() {
                 (self.gl_clear)(GL_COLOR_BUFFER_BIT);
                 (self.gl_use_program)(self.program);
                 (self.gl_bind_texture)(GL_TEXTURE_2D, self.texture);
-                (self.gl_tex_image_2d)(
-                    GL_TEXTURE_2D,
-                    0,
-                    GL_RGBA as i32,
-                    canvas_w as i32,
-                    canvas_h as i32,
-                    0,
-                    GL_RGBA,
-                    GL_UNSIGNED_BYTE,
-                    canvas.as_ptr() as *const c_void,
-                );
+                // Re-specifying texture storage every frame (glTexImage2D)
+                // can stall some GL drivers; allocate only when the canvas
+                // size changes (200 vs 240 lines), otherwise update in place.
+                if self.tex_w != canvas_w || self.tex_h != canvas_h {
+                    (self.gl_tex_image_2d)(
+                        GL_TEXTURE_2D,
+                        0,
+                        GL_RGBA as i32,
+                        canvas_w as i32,
+                        canvas_h as i32,
+                        0,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        canvas.as_ptr() as *const c_void,
+                    );
+                    self.tex_w = canvas_w;
+                    self.tex_h = canvas_h;
+                } else {
+                    (self.gl_tex_sub_image_2d)(
+                        GL_TEXTURE_2D,
+                        0,
+                        0,
+                        0,
+                        canvas_w as i32,
+                        canvas_h as i32,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        canvas.as_ptr() as *const c_void,
+                    );
+                }
                 let x0 = 2.0 * rx as f32 / win_w as f32 - 1.0;
                 let x1 = 2.0 * (rx + rw) as f32 / win_w as f32 - 1.0;
                 let y_top = 1.0 - 2.0 * ry as f32 / win_h as f32;
@@ -536,7 +566,7 @@ mod imp {
         pub fn ensure_size(&mut self, _width: usize, _height: usize) -> bool {
             false
         }
-        pub fn present(&self, _canvas: &[u32], _canvas_w: usize, _canvas_h: usize, _rect: (usize, usize, usize, usize)) {}
+        pub fn present(&mut self, _canvas: &[u32], _canvas_w: usize, _canvas_h: usize, _rect: (usize, usize, usize, usize)) {}
     }
 }
 

@@ -16,8 +16,8 @@ const INIT_VY: f32 = -20.0 / 16.0;
 /// First SFX id (1-based KE_MAIN.DIG track) played by each spell effect.
 /// Taken from the `push imm; call FUN_00010eb0` in each FUN_0002dxxx spell.
 const SPELL_SFX: [u16; 28] = [
-    28, 27, 31, 25, 30, 30, 35, 26, 30, 25, 31, 31, 31, 33, 25, 26,
-    26, 26, 25, 30, 26, 0, 28, 26, 26, 26, 26, 32,
+    28, 27, 31, 25, 27, 30, 35, 26, 28, 25, 28, 27, 31, 33, 25, 26,
+    26, 26, 25, 30, 26, 0, 27, 26, 26, 26, 26, 32,
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -37,7 +37,7 @@ pub struct GameInput {
     pub down_arrow: bool,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum GameStatus {
     Continue,
     GameOver,
@@ -80,6 +80,13 @@ struct Ball {
     /// Transpa Ball flag (original ball flag bit 1, bright-green sprites):
     /// passes through enemies until the spell expires / ball reaches bottom.
     transpa: bool,
+    /// Original ball[8] consecutive-brick-hit counter used by FUN_2baf0's
+    /// anti-stuck nudge. Reset to 0 when at least two probe points miss.
+    hit_count: u8,
+    /// One-frame sprite-selection latch: original FUN_2baf0 chooses the
+    /// transpa sprite from flag bit 2 before clearing that flag at the cutoff,
+    /// then uses the already-chosen sprite for this frame's box and draw.
+    transpa_draw: bool,
 }
 
 struct Pickup {
@@ -87,6 +94,7 @@ struct Pickup {
     y: f32,
     spell: usize,
     strength: u8,
+    started: bool,
     frame: usize,
     timer: i32,
     w: f32,
@@ -100,6 +108,10 @@ struct Enemy {
     vy: f32,
     etype: usize,
     hp: i32,
+    /// Original enemy flag byte bit 2: set when hit by a ball/shot. A hit
+    /// enemy with hp <= 0 is detonated later in FUN_2e350 after moving.
+    hit: bool,
+    started: bool,
     frame: usize,
     timer: i32,
     /// Original enemy[6] direction-change timer (0..511).
@@ -111,6 +123,7 @@ struct Enemy {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+#[derive(Debug)]
 enum EffectKind {
     EnemyExplosion,
     DoorRocket,
@@ -126,6 +139,7 @@ struct Effect {
     y: f32,
     vx: f32,
     vy: f32,
+    started: bool,
     frame: usize,
     timer: i32,
 }
@@ -209,8 +223,11 @@ pub struct Game {
     racket_spawn_step: u16,
     racket_spawn_timer: u16,
     death_anim: bool,
+    death_complete: bool,
     death_step: u16,
     death_timer: u16,
+    idle_timer_ms: f32,
+    frame_dt_ms: f32,
     shield_anim_frame: usize,
     shield_anim_timer: i32,
 
@@ -230,6 +247,11 @@ pub struct Game {
     power_active: bool,
     weapon: Option<Weapon>,
 
+    // last logical pointer coordinates (for Bier/CAG re-seat and placement)
+    pointer_x: f32,
+    pointer_y: f32,
+    pointer_valid: bool,
+
     // horde state
     horde_total: usize,
     horde_remaining: usize,
@@ -242,6 +264,7 @@ pub struct Game {
     boss_max_hp: i32,       // DAT_4b35e
     player_hp: i32,         // DAT_4b36e
     boss_bullets: Vec<BossBullet>,
+    boss_player_x: f32,     // pointer x used for ship/player shots/collision
     boss_player_y: f32,     // mouse/anchor y (16..149)
     boss_recoil: i16,       // DAT_4b362
     boss_fire_cool: bool,   // DAT_48d5e
@@ -255,9 +278,12 @@ pub struct Game {
     boss_head_sprite: usize,// 26/27/28
     boss_prev_player_hp: i32, // DAT_4b370
     boss_prev_boss_hp: i32,   // DAT_4b364
-    boss_end_timer: i32,    // DAT_4b340
-    boss_explode_timer: i32,// DAT_4b34c
+    boss_end_timer: f32,    // DAT_4b340 (milliseconds)
+    boss_explode_timer: f32,// DAT_4b34c (milliseconds)
     boss_end_state: u8,     // 0 fight, 1 boss dying/win, 2 player dying/lose
+    boss_flash: i32,        // DAT_4b35c palette pulse counter
+    boss_flash_draw: i32,   // pulse value applied during the current frame
+    boss_fade: f32,         // 1.0 = black, 0.0 = normal (palette fade-in)
 
     pub checkpoint: usize,
     pub horde_disabled: bool,
@@ -318,8 +344,11 @@ impl Game {
             racket_spawn_step: 0,
             racket_spawn_timer: 4,
             death_anim: false,
+            death_complete: false,
             death_step: 0,
             death_timer: 4,
+            idle_timer_ms: 0.0,
+            frame_dt_ms: 1000.0 / 70.0,
             shield_anim_frame: 0,
             shield_anim_timer: 3,
             score_exp: 0,
@@ -336,6 +365,9 @@ impl Game {
             transpa_timer: 0,
             power_active: false,
             weapon: None,
+            pointer_x: 0.0,
+            pointer_y: 0.0,
+            pointer_valid: false,
             horde_total: 0,
             horde_remaining: 0,
             horde_spawn_timer: 0,
@@ -345,6 +377,7 @@ impl Game {
             boss_max_hp: 0,
             player_hp: 0,
             boss_bullets: Vec::new(),
+            boss_player_x: 4.0,
             boss_player_y: 82.0,
             boss_recoil: 0,
             boss_fire_cool: false,
@@ -358,9 +391,12 @@ impl Game {
             boss_head_sprite: 28,
             boss_prev_player_hp: 100,
             boss_prev_boss_hp: 200,
-            boss_end_timer: 0,
-            boss_explode_timer: 0,
+            boss_end_timer: 0.0,
+            boss_explode_timer: 0.0,
             boss_end_state: 0,
+            boss_flash: 0,
+            boss_flash_draw: 0,
+            boss_fade: 0.0,
             checkpoint: start_level / 10,
             horde_disabled: false,
             boss_disabled: false,
@@ -381,6 +417,14 @@ impl Game {
         if self.phase == Phase::Normal {
             self.intro_stage = 1;
             self.intro_frame = 0;
+        }
+    }
+
+    /// Actual frame duration in milliseconds (used by the original
+    /// millisecond-based timers: racket idle death and boss end sequence).
+    pub fn set_frame_dt_ms(&mut self, dt_ms: f32) {
+        if dt_ms.is_finite() && dt_ms > 0.0 {
+            self.frame_dt_ms = dt_ms.clamp(1.0, 1000.0);
         }
     }
 
@@ -433,9 +477,11 @@ impl Game {
     }
 
     fn spawn_effect(&mut self, kind: EffectKind, x: f32, y: f32, vx: f32, vy: f32) {
-        let script = Self::effect_script(kind);
-        let dur = script[0].1 as i32;
-        self.effects.push(Effect { kind, x, y, vx, vy, frame: 0, timer: dur });
+        // Original FUN_2e240 initializes timer=0 and script pointer table-6;
+        // the first FUN_2dfc0 update advances to record 0. Effects spawned
+        // after FUN_2dfc0 (e.g. by enemies) are not processed/drawn until the
+        // next frame.
+        self.effects.push(Effect { kind, x, y, vx, vy, started: false, frame: 0, timer: 0 });
         // keep the particle list bounded
         if self.effects.len() > 96 {
             self.effects.remove(0);
@@ -447,15 +493,22 @@ impl Game {
         while i < self.effects.len() {
             self.effects[i].x += self.effects[i].vx;
             self.effects[i].y += self.effects[i].vy;
-            self.effects[i].timer -= 1;
-            if self.effects[i].timer <= 0 {
+            if !self.effects[i].started {
+                self.effects[i].started = true;
+                self.effects[i].frame = 0;
                 let script = Self::effect_script(self.effects[i].kind);
-                self.effects[i].frame += 1;
-                if self.effects[i].frame >= script.len() {
-                    self.effects.remove(i);
-                    continue;
+                self.effects[i].timer = script[0].1 as i32;
+            } else {
+                self.effects[i].timer -= 1;
+                if self.effects[i].timer < 1 {
+                    let script = Self::effect_script(self.effects[i].kind);
+                    self.effects[i].frame += 1;
+                    if self.effects[i].frame >= script.len() {
+                        self.effects.remove(i);
+                        continue;
+                    }
+                    self.effects[i].timer = script[self.effects[i].frame].1 as i32;
                 }
-                self.effects[i].timer = script[self.effects[i].frame].1 as i32;
             }
             i += 1;
         }
@@ -525,8 +578,10 @@ impl Game {
         self.racket_spawn_step = 0;
         self.racket_spawn_timer = 4;
         self.death_anim = false;
+        self.death_complete = false;
         self.death_step = 0;
         self.death_timer = 4;
+        self.idle_timer_ms = 0.0;
         self.shield_anim_frame = 0;
         self.shield_anim_timer = 3;
         self.score_exp = 0;
@@ -560,6 +615,8 @@ impl Game {
             glued: true,
             glue_dx: 0.0,
             transpa: false,
+            hit_count: 0,
+            transpa_draw: false,
         };
         self.balls.push(ball);
     }
@@ -668,9 +725,12 @@ impl Game {
 
 
     fn add_score(&mut self, base: u32) {
-        let exp = self.score_exp.clamp(0, 14) as u32;
-        let gain = base.saturating_mul(1u32 << exp);
-        self.score = self.score.saturating_add(gain).min(999_999);
+        // Original adds `base << (score_exp & 0x1f)` to the 32-bit score
+        // (x86 shift count is masked to 5 bits; the score does not clamp at
+        // 999999 in RAM).
+        let exp = (self.score_exp as u32) & 0x1f;
+        let gain = base.wrapping_shl(exp);
+        self.score = self.score.wrapping_add(gain);
         if self.score > self.highscore {
             self.highscore = self.score;
         }
@@ -680,18 +740,17 @@ impl Game {
         if self.enemies.len() >= 8 { return; }
         let etype = etype.min(7);
         let anim = ENEMY_ANIMS[etype];
-        let (sidx, dur) = anim[0];
+        let (sidx, _dur) = anim[0];
         let sp = assets.nmy.get(sidx as usize).unwrap();
         let mut vx = 1.0f32;
         if self.rand() & 1 == 0 { vx = -vx; }
         let hp = (self.level_index / 20) as i32 + 2;
         // Original spawn: enemy[6] = (FUN_2ebc4() & 0xffff) >> 7 (0..511)
         let move_timer = ((self.rand() & 0xffff) >> 7) as i32;
-        let timer = dur as i32;
         self.sfx(40); // KENMYCRE
         self.enemies.push(Enemy {
-            x, y, vx, vy: 1.0, etype, hp,
-            frame: 0, timer, move_timer,
+            x, y, vx, vy: 1.0, etype, hp, hit: false,
+            started: false, frame: 0, timer: 0, move_timer,
             w: sp.w as f32, h: sp.h as f32, dx: sp.dx, dy: sp.dy,
         });
     }
@@ -699,25 +758,38 @@ impl Game {
     fn spawn_pickup(&mut self, assets: &Assets, spell: usize, strength: u8, x: f32, y: f32) {
         if spell >= 28 || self.pickups.len() >= 24 { return; }
         let anim = SPELL_ICONS[spell];
-        let (sidx, dur) = anim[0];
+        let (sidx, _dur) = anim[0];
         let sp = assets.spell.get(sidx as usize).unwrap();
         self.pickups.push(Pickup {
             x, y, spell, strength: strength.clamp(1, 4),
-            frame: 0, timer: dur as i32,
+            started: false, frame: 0, timer: 0,
             w: sp.w as f32, h: sp.h as f32,
         });
+        self.sfx(0x1d); // original FUN_2d700 plays SFX 0x1d on pickup spawn
     }
 
     // ------------------------------------------------------------ update
     pub fn update(&mut self, assets: &Assets, inp: &GameInput) -> GameStatus {
+        self.update_with_dt(assets, inp, 1000.0 / 70.0)
+    }
+
+    pub fn update_with_dt(&mut self, assets: &Assets, inp: &GameInput, dt_ms: f32) -> GameStatus {
+        if dt_ms.is_finite() && dt_ms > 0.0 {
+            self.frame_dt_ms = dt_ms.clamp(1.0, 1000.0);
+        }
         if self.paused {
-            if inp.p_pressed || inp.space_pressed || inp.escape_pressed {
+            // Original pause screen resumes on mouse L/R, joystick buttons,
+            // Space, Ctrl, Escape or P; arrows do not resume it.
+            if inp.p_pressed || inp.space_pressed || inp.escape_pressed
+                || inp.left_pressed || inp.right_pressed || inp.ctrl_pressed
+            {
                 self.paused = false;
             }
             return GameStatus::Continue;
         }
-        let any_glued = self.balls.iter().any(|b| b.glued);
-        if inp.p_pressed || (inp.space_pressed && !any_glued) {
+        // Original FUN_21edc pauses only on key 0x50 ('P'); Space is the
+        // glued-ball release / boss fire key and must not pause normal play.
+        if inp.p_pressed {
             self.paused = true;
             return GameStatus::Continue;
         }
@@ -744,137 +816,105 @@ impl Game {
             }
             return GameStatus::Continue;
         }
-        if self.death_anim {
-            self.update_effects();
-            self.update_temp_respawns();
-            self.death_timer = self.death_timer.saturating_sub(1);
-            if self.death_timer < 1 {
-                self.death_timer = 4;
-                self.death_step += 1;
-                if self.death_step >= 18 {
-                    self.death_anim = false;
-                    self.complete_death_respawn(assets);
-                }
-            }
-            return GameStatus::Continue;
-        }
-        if self.phase == Phase::Boss && inp.escape_pressed {
-            return GameStatus::GameOver;
-        }
         self.frame += 1;
+        if inp.mouse_valid {
+            self.pointer_x = inp.mouse_x;
+            self.pointer_y = inp.mouse_y;
+            self.pointer_valid = true;
+        }
+        match self.phase {
+            Phase::Normal | Phase::Horde => self.update_play(assets, inp),
+            Phase::Boss => self.update_boss(assets, inp),
+        }
+    }
+
+    /// Normal and horde gameplay share the original FUN_21edc frame order:
+    /// racket, balls, shots, pickups, effects, enemies, temp respawns, then
+    /// the death/clear/extra-life checks.
+    fn update_play(&mut self, assets: &Assets, inp: &GameInput) -> GameStatus {
+        // The glue effect's 50-frame growth timer (5 records * 10 frames)
+        // starts on the pickup frame and advances from the next frame on.
+        self.advance_glue_timer();
+
+        self.update_racket(assets, inp);
+        self.update_balls(assets, inp);
+        self.update_weapon(assets, inp);
+        self.update_shots(assets);
+        self.update_pickups(assets, inp);
         self.update_effects();
-        // shield / C.A.G. star animation timer (original racket[0x24]/[0x26])
-        if self.shields > 0 || self.cag_timer > 0 {
-            self.shield_anim_timer -= 1;
-            if self.shield_anim_timer < 1 {
-                self.shield_anim_timer = 3;
-                self.shield_anim_frame = (self.shield_anim_frame + 1) % 10;
-            }
-        } else {
-            self.shield_anim_frame = 0;
-            self.shield_anim_timer = 3;
-        }
-        // racket materialization animation (original flag 0x02)
-        if self.racket_spawn_anim {
-            self.racket_spawn_timer = self.racket_spawn_timer.saturating_sub(1);
-            if self.racket_spawn_timer < 1 {
-                self.racket_spawn_timer = 4;
-                self.racket_spawn_step += 1;
-                if self.racket_spawn_step as i32 >= self.racket_size + 8 {
-                    self.racket_spawn_anim = false;
-                }
-            }
-        } else {
-            self.update_spell_animations();
+        self.update_enemies(assets);
+        self.update_temp_respawns();
+
+        // FUN_21edc trigger: Escape or no balls and no pickups in a normal
+        // level starts the racket death animation (through FUN_2b8cc).
+        if !self.death_anim
+            && (inp.escape_pressed
+                || (self.balls.is_empty()
+                    && self.pickups.is_empty()
+                    && self.phase == Phase::Normal))
+        {
+            self.start_death();
         }
 
-        // Release glued balls (left mouse button press / Space / C.A.G.).
-        // Original FUN_2baf0 checks FUN_1e268(1), FUN_107d4(0x20) and flag 8
-        // (C.A.G.), NOT Ctrl; it converts stored relative x back to absolute
-        // using racket.x, snaps y to racket.y, keeps velocity and releases at
-        // most one glued ball per frame (local_c).
-        let release = !self.racket_spawn_anim && (inp.left_pressed || inp.space_pressed || self.cag_timer > 0);
-        if release {
-            for b in self.balls.iter_mut() {
-                if b.glued {
-                    b.x = self.racket_cx + b.glue_dx;
-                    b.y = self.racket_cy;
-                    b.glued = false;
-                    break;
-                }
-            }
+        // Level / horde clear check comes before the death-completion cleanup
+        // in FUN_21edc (line 33).
+        let cleared = match self.phase {
+            Phase::Normal => self.breakable == 0,
+            Phase::Horde => self.horde_remaining == 0,
+            Phase::Boss => false,
+        };
+        if cleared && self.pickups.is_empty() {
+            return self.advance_after_clear(assets);
         }
 
-        // Escape kills the racket
-        if inp.escape_pressed && self.phase != Phase::Boss {
-            if self.lose_life(assets) {
+        // FUN_21edc line 42: pressing key 1 (Escape) while DAT_4ae24 == 0
+        // skips the wait/extra-life path and goes straight to cleanup + lives
+        // decrement (return 2 respawn / 3 game over), even if the death
+        // animation was just started on the same frame.
+        if inp.escape_pressed {
+            self.death_anim = false;
+            self.death_complete = false;
+            self.lives -= 1;
+            if self.lives < 0 {
                 return GameStatus::GameOver;
             }
+            self.complete_death_respawn(assets);
             return GameStatus::Continue;
         }
 
-        // Update timers
-        if self.invert_timer > 0 { self.invert_timer -= 1; }
-        if self.cage_timer > 0 { self.cage_timer -= 1; }
-        if self.cag_timer > 0 { self.cag_timer -= 1; }
-        if self.bulb_timer > 0 { self.bulb_timer -= 1; }
-        if self.transpa_timer > 0 { self.transpa_timer -= 1; }
-        if self.transpa_timer == 0 {
-            // Once the Transpa timer ends, balls already past y=0x980 (152 px)
-            // lose the bright-green/pass-through flag immediately.
-            for b in self.balls.iter_mut() {
-                if b.transpa && b.y > 0x980 as f32 / 16.0 {
-                    b.transpa = false;
-                }
-            }
-        }
-
-        match self.phase {
-            Phase::Normal => {
-                if let GameStatus::GameOver = self.update_normal(assets, inp) {
-                    return GameStatus::GameOver;
-                }
-            }
-            Phase::Horde => {
-                if let GameStatus::GameOver = self.update_horde(assets, inp) {
-                    return GameStatus::GameOver;
-                }
-            }
-            Phase::Boss => {
-                if let GameStatus::GameOver = self.update_boss(assets, inp) {
-                    return GameStatus::GameOver;
-                }
-            }
-        }
-
-        // Original FUN_0002e9d0: temporary-brick respawn queue timers.
-        self.update_temp_respawns();
-        // Original FUN_000228c4: extra life every 2000 points.
-        if self.phase != Phase::Boss {
+        if !self.death_complete {
             self.check_extra_life();
         }
 
-        // Original FUN_00021edc triggers racket death only when there are no
-        // balls AND no remaining pickups (pickups can still be caught).
-        if self.phase == Phase::Normal && self.balls.is_empty() &&
-           self.pickups.is_empty() && !self.paused {
-            if self.lose_life(assets) {
+        if self.death_complete {
+            self.death_complete = false;
+            self.death_anim = false;
+            self.lives -= 1;
+            if self.lives < 0 {
                 return GameStatus::GameOver;
             }
+            self.complete_death_respawn(assets);
+            return GameStatus::Continue;
         }
         GameStatus::Continue
     }
 
-    fn update_spell_animations(&mut self) {
-        // Glue grows over the paddle (sprites 25..29, 10 frames each) and only
-        // sets the sticky racket flag 0x40 once its 50-frame animation ends.
+    fn advance_glue_timer(&mut self) {
         if self.glue_anim_timer > 0 {
             self.glue_anim_timer -= 1;
             if self.glue_anim_timer == 0 {
                 self.glue_active = true;
             }
         }
-        // Extender/Shrinker target size: one step every 3 frames.
+    }
+
+    #[cfg(test)]
+    fn update_spell_animations(&mut self) {
+        self.advance_glue_timer();
+        self.advance_size_animation();
+    }
+
+    fn advance_size_animation(&mut self) {
         if self.racket_size_anim {
             self.racket_size_timer -= 1;
             if self.racket_size_timer < 1 {
@@ -890,64 +930,86 @@ impl Game {
         }
     }
 
-    fn update_normal(&mut self, assets: &Assets, inp: &GameInput) -> GameStatus {
-        // --- racket movement
-        self.update_racket(assets, inp);
-
-        // --- weapon firing / cooldown
-        self.update_weapon(assets, inp);
-
-        // --- enemy spawning
-        if !self.enemies.is_empty() || self.spawn_interval > 0 {
-            self.spawn_timer -= 1;
-            if self.spawn_timer == 55 {
-                // top-door rocket motor animation before an enemy emerges
-                self.spawn_effect(EffectKind::DoorRocket, 144.0, 16.0, 0.0, 0.0);
-            }
-            if self.spawn_timer <= 0 {
-                self.spawn_timer = self.spawn_interval.max(1);
-                if self.enemies.len() < 8 {
-                    let t = self.spawn_types[self.spawn_cycle % 8] as usize;
-                    self.spawn_cycle += 1;
-                    self.spawn_enemy(assets, t, 160.0, 16.0);
-                }
-            }
-        }
-
-        // --- move enemies
-        self.update_enemies(assets);
-
-        // --- enemy / paddle collisions in normal levels
-        if let GameStatus::GameOver = self.process_enemy_paddle_collisions(assets) {
-            return GameStatus::GameOver;
-        }
-
-        // --- ball movement & collisions
-        self.update_balls(assets, inp);
-
-        // --- shots
-        self.update_shots(assets);
-
-        // --- pickups
-        if self.update_pickups(assets, inp) {
-            return GameStatus::GameOver;
-        }
-
-        // --- temp bricks respawn
-
-        // --- level clear? (bricks gone and all pickups gone)
-        if self.breakable <= 0 && self.pickups.is_empty() {
-            return self.on_level_cleared(assets);
-        }
-        GameStatus::Continue
-    }
-
     fn update_racket(&mut self, assets: &Assets, inp: &GameInput) {
-        // Original FUN_2ae30 history shift at frame start:
+        // Idle auto-death: original FUN_2ae30 compares the current x with its
+        // previous history entry at the start of the frame and accumulates
+        // time delta; > 900000 ms sets lives to 0 and starts death (2b8cc).
+        if self.racket_cx == self.racket_prev_x {
+            self.idle_timer_ms += self.frame_dt_ms;
+            if self.idle_timer_ms > 900_000.0 {
+                self.lives = 0;
+                self.start_death();
+            }
+        } else {
+            self.idle_timer_ms = 0.0;
+        }
+
+        // FUN_2ae30 history shift at frame start:
         // racket[8]=racket[6]; racket[6]=racket[4]; racket[4]=racket[0].
         let old_x = self.racket_cx;
         self.racket_prev2_x = self.racket_prev_x;
         self.racket_prev_x = old_x;
+
+        // Materialization animation (racket flag bit 1): advances timer and
+        // step, clears the flag after size + 8 steps; no input/timers run.
+        if self.racket_spawn_anim {
+            self.racket_spawn_timer = self.racket_spawn_timer.saturating_sub(1);
+            if self.racket_spawn_timer < 1 {
+                self.racket_spawn_timer = 4;
+                self.racket_spawn_step += 1;
+                if self.racket_spawn_step as i32 >= self.racket_size + 8 {
+                    self.racket_spawn_anim = false;
+                }
+            }
+            return;
+        }
+
+        // Death animation (racket flag bit 0, FUN_2b8cc): timer 4 frames per
+        // step; table 0x48eec has six 4-frame shrinking/explosion records and
+        // a negative-duration terminator at index 6.
+        if self.death_anim {
+            self.death_timer = self.death_timer.saturating_sub(1);
+            if self.death_timer < 1 {
+                self.death_timer = 4;
+                let idx = self.death_step as i32 - 11;
+                self.death_step += 1;
+                if idx >= 6 {
+                    // Negative-duration record reached: DAT_4ae24 = 0xff.
+                    self.death_step -= 1;
+                    self.death_complete = true;
+                }
+            }
+            return;
+        }
+
+        // Original timer order inside FUN_2ae30 (after spawn/death returns):
+        // size animation, bulb fade, transparency timer.
+        self.advance_size_animation();
+        if self.bulb_timer > 0 {
+            self.bulb_timer -= 1;
+        }
+        if self.transpa_timer > 0 {
+            self.transpa_timer -= 1;
+            if self.transpa_timer == 0 {
+                for b in self.balls.iter_mut() {
+                    if b.transpa && b.y > 0x980 as f32 / 16.0 {
+                        b.transpa = false;
+                    }
+                }
+            }
+        }
+
+        // Shield / C.A.G. star animation timer (original racket[0x24]/[0x26]).
+        if self.shields > 0 || self.cag_timer > 0 {
+            self.shield_anim_timer -= 1;
+            if self.shield_anim_timer < 1 {
+                self.shield_anim_timer = 3;
+                self.shield_anim_frame = (self.shield_anim_frame + 1) % 10;
+            }
+        } else {
+            self.shield_anim_frame = 0;
+            self.shield_anim_timer = 3;
+        }
 
         let sp = assets.rack.get((9 + self.racket_size.clamp(0, 12)) as usize).unwrap();
         // FUN_0002b954: span = sprite_width - 2; half = span >> 1;
@@ -956,26 +1018,49 @@ impl Game {
         let half = (span >> 1) as f32;
         let min_x = LEFT + half;
         let max_x = RIGHT - half;
-        // FUN_0002ba3c: normal y is locked at 0xbc (188); Reactor allows
-        // 0x18..0xbc (24..188).
-        let min_y = 0x18 as f32;
+        // FUN_0002ba3c: normal/horde y is locked at 0xbc (188); only the
+        // Reactor handler installs 0x18..0xbc (24..188) bounds. Horde sets
+        // the rocket-motor flag after 2ba3c, so it does not widen the bounds.
+        let jetpack = self.reactor;
+        let min_y = if jetpack { 0x18 as f32 } else { 0xbc as f32 };
         let max_y = 0xbc as f32;
 
-        if self.racket_spawn_anim {
-            return;
-        }
+        // C.A.G. branch (racket flag bit 8). Original decrements the timer,
+        // clears the flag at <=0 but still performs tracking this frame.
         if self.cag_timer > 0 {
-            // C.A.G.: chases the lowest non-glued ball using its pixel queue x
-            // (ball.x >> 4) by up to 8 px/frame, and returns home y by +5.
+            self.cag_timer -= 1;
             let mut target_x = self.racket_cx;
-            let mut best_y = -1.0f32;
+            // Original FUN_2ae30 stores the selected y in pixels (`di`) but
+            // compares the next ball's fixed-point 1/16 y directly against it
+            // (`cmp dx, di`), while pickups are compared in pixels. Emulate
+            // that mixed-unit selection rather than simply taking the lowest
+            // ball.
+            let mut best_y = 0i32;
+            let mut found = false;
             for b in &self.balls {
-                if !b.glued && b.y > best_y {
-                    best_y = b.y;
+                let fixed_y = (b.y * 16.0).floor() as i32;
+                if !b.glued && fixed_y > best_y {
+                    best_y = fixed_y >> 4;
                     target_x = b.x.floor();
+                    found = true;
                 }
             }
-            if best_y >= 0.0 {
+            // Original FUN_2ae30 only scans pickups when the first ball's vy
+            // is negative (DAT_4acd4[3] < 0); the ball scan above is always
+            // performed. If no balls exist the original reads stale memory;
+            // Rust conservatively skips the pickup scan in that rare case.
+            let scan_pickups = self.balls.first().map_or(false, |b| b.vy < 0.0);
+            if scan_pickups {
+                for p in &self.pickups {
+                    let excluded = matches!(p.spell, 1 | 3 | 4 | 9 | 11 | 14 | 18 | 22);
+                    if !excluded && p.y.floor() as i32 > best_y {
+                        best_y = p.y.floor() as i32;
+                        target_x = p.x.floor();
+                        found = true;
+                    }
+                }
+            }
+            if found {
                 let diff = target_x - self.racket_cx;
                 if diff > 0.0 {
                     self.racket_cx += diff.min(8.0);
@@ -990,53 +1075,82 @@ impl Game {
             self.racket_cy = self.racket_cy.clamp(min_y, max_y).round();
             return;
         }
+
+        // Cage branch (racket flag byte1 bit 0): original decrements the
+        // timer and returns frozen regardless; when it reaches <=0 it clears
+        // the flag and clamps position, so input resumes on the next frame.
         if self.cage_timer > 0 {
-            // Cage (original racket flag 0x100): racket is frozen in place.
+            self.cage_timer -= 1;
+            if self.cage_timer < 0 {
+                self.cage_timer = 0;
+            }
             return;
         }
-        let mut target = self.racket_cx;
-        if inp.mouse_valid {
-            target = inp.mouse_x.round();
-        } else {
-            if inp.left_arrow { target -= 4.0; }
-            if inp.right_arrow { target += 4.0; }
-        }
-        if self.invert_timer > 0 {
-            // Original invert uses racket min_x+max_x == 320 minus mouse x.
-            target = 320.0 - target;
-        }
-        self.racket_cx = target.clamp(min_x, max_x).round();
 
-        if self.reactor {
-            let mut ty = self.racket_cy;
-            if inp.mouse_valid {
-                ty = inp.mouse_y.round();
-            } else {
-                if inp.up_arrow { ty -= 3.0; }
-                if inp.down_arrow { ty += 3.0; }
-            }
-            self.racket_cy = ty.clamp(min_y, max_y).round();
+        // Normal pointer / arrows / joystick movement. The mouse pointer is
+        // clamped to the installed racket pointer bounds (equivalent to the
+        // original 1e6cc/1e774 mouse bounds), then arrow keys adjust it.
+        let mut tx = if inp.mouse_valid {
+            inp.mouse_x.round()
         } else {
-            self.racket_cy = max_y;
+            self.racket_cx
+        };
+        let mut ty = if inp.mouse_valid {
+            inp.mouse_y.round()
+        } else {
+            self.racket_cy
+        };
+        tx = tx.clamp(min_x, max_x);
+        ty = ty.clamp(min_y, max_y);
+        if inp.left_arrow { tx = (tx - 4.0).max(min_x); }
+        if inp.right_arrow { tx = (tx + 4.0).min(max_x); }
+        if inp.up_arrow { ty = (ty - 3.0).max(min_y); }
+        if inp.down_arrow { ty = (ty + 3.0).min(max_y); }
+        tx = tx.clamp(min_x, max_x);
+        ty = ty.clamp(min_y, max_y);
+        if inp.mouse_valid || inp.left_arrow || inp.right_arrow || inp.up_arrow || inp.down_arrow {
+            self.pointer_x = tx;
+            self.pointer_y = ty;
+            self.pointer_valid = true;
         }
+
+        // Bier inversion (racket flag bit 0x10): original decrements the
+        // timer, then positions the racket at mirror_x = min_x+max_x-pointer_x
+        // and y=pointer_y. Even on the frame the timer reaches 0 the racket is
+        // still placed at the mirrored position; normal following resumes on
+        // the next frame. During the final 0x20 frames draw_racket flickers.
+        let invert_active = self.invert_timer > 0;
+        if invert_active {
+            self.invert_timer -= 1;
+            let mirrored = (min_x + max_x) - tx;
+            self.racket_cx = mirrored.clamp(min_x, max_x).round();
+            self.racket_cy = ty.clamp(min_y, max_y).round();
+            return;
+        }
+
+        self.racket_cx = tx.round();
+        self.racket_cy = ty.round();
     }
 
     fn update_weapon(&mut self, _assets: &Assets, inp: &GameInput) {
-        if self.racket_spawn_anim { return; }
-        let (kind, _cooldown, speed, max_shots) = match &self.weapon {
-            Some(w) => (w.kind, w.cooldown, w.speed, w.max_shots),
+        let (kind, cooldown, cooldown_total, speed, max_shots) = match &self.weapon {
+            Some(w) => (w.kind, w.cooldown, w.cooldown_total, w.speed, w.max_shots),
             None => return,
         };
         // Original FUN_2cb00 firing condition uses press-edge events:
         // FUN_1e268(2) right mouse click, FUN_107d4(6) Control key press,
         // joystick button 0x20, or racket flag 0x8 (C.A.G. auto-fire).
         let want_shoot = inp.right_pressed || inp.ctrl_pressed || self.cag_timer > 0;
-        // cooldown decrement
-        if let Some(w) = self.weapon.as_mut() {
-            if w.cooldown > 0 { w.cooldown -= 1; }
-        }
-        let ready = self.weapon.as_ref().map(|w| w.cooldown == 0).unwrap_or(false);
-        if ready && want_shoot && self.shots.len() < max_shots {
+        // Exact FUN_2cb00 timing: while cooldown != 0 it is decremented and
+        // firing is not attempted; once it reaches 0 it stays 0 until a shot
+        // is fired (new cooldown = cooldown_total). This makes the post-fire
+        // gap cooldown_total + 1 frames, and firing becomes ready on the frame
+        // after the last decrement reaches zero.
+        if cooldown != 0 {
+            if let Some(w) = self.weapon.as_mut() {
+                w.cooldown -= 1;
+            }
+        } else if want_shoot && self.shots.len() < max_shots {
             // Original FUN_2d38c receives racket.x/racket.y (queue coords).
             self.shots.push(Shot {
                 x: self.racket_cx, y: self.racket_cy,
@@ -1046,18 +1160,79 @@ impl Game {
             let snd = match kind { 0 => 43, 1 => 44, _ => 42 };
             self.sfx(snd);
             if let Some(w) = self.weapon.as_mut() {
-                w.cooldown = w.cooldown_total;
+                w.cooldown = cooldown_total;
             }
         }
     }
 
     fn update_enemies(&mut self, assets: &Assets) {
+        // ---- spawn block (start of original FUN_2e350) ----
+        match self.phase {
+            Phase::Normal => {
+                if self.spawn_interval > 0 {
+                    // Original checks DAT_4ae14 == 0x37 (55) before decrementing.
+                    if self.spawn_timer == 55 {
+                        self.spawn_effect(EffectKind::DoorRocket, 144.0, 16.0, 0.0, 0.0);
+                    }
+                    self.spawn_timer -= 1;
+                    if self.spawn_timer <= 0 {
+                        self.spawn_timer = self.spawn_interval.max(1);
+                        if self.spawn_cycle > 7 {
+                            self.spawn_cycle -= 8;
+                        }
+                        let t = self.spawn_types[self.spawn_cycle % 8] as usize;
+                        self.spawn_cycle = (self.spawn_cycle + 1) % 8;
+                        // FUN_2e8d4 itself enforces the 8-enemy cap; the spawn
+                        // cycle and timer still advance when full.
+                        self.spawn_enemy(assets, t.min(7), 160.0, 16.0);
+                    }
+                }
+            }
+            Phase::Horde => {
+                // Original horde spawn gate: DAT_4adf2 - active_enemies >= 1.
+                if self.horde_remaining > self.enemies.len() {
+                    let interval = [120, 110, 100, 90, 80, 70]
+                        [self.horde_ordinal.saturating_sub(1).min(5)];
+                    // Original checks DAT_4ae14 == 0x16 (22) before decrement.
+                    if self.horde_spawn_timer == 22 {
+                        self.spawn_effect(EffectKind::DoorRocketBoss, 144.0, 16.0, 0.0, 0.0);
+                    }
+                    self.horde_spawn_timer -= 1;
+                    if self.horde_spawn_timer <= 0 {
+                        self.horde_spawn_timer = interval;
+                        // Every horde spawn cycle drops a knife at (160,32),
+                        // even if the enemy cap is full.
+                        self.spawn_pickup(assets, 1, 1, 160.0, 32.0);
+                        let mut etype = self.rand_range(8) as usize;
+                        if etype == 5 {
+                            etype = 0;
+                        }
+                        self.spawn_enemy(assets, etype, 160.0, 16.0);
+                    }
+                }
+            }
+            Phase::Boss => {}
+        }
+
+        let r_hit = self.racket_hit_rect(assets);
+        let g_hit = if self.spectre { Some(self.ghost_hit_rect(assets)) } else { None };
         let frame_now = self.frame;
+        let bottom_limit = if self.phase == Phase::Horde { 0x98 as f32 } else { 0xc8 as f32 };
+
         let mut i = 0;
         while i < self.enemies.len() {
-            // Original enemy[6] movement/direction timer: decrement; when <1
-            // pick a new 0..511 timer and flip vy or vx based on frame bits.
-            if self.enemies[i].move_timer <= 1 {
+            // ---- direction timer + movement (FUN_2e350 exact order):
+            // decrement timer, move by current vx/vy, then if timer < 1 pick
+            // a new 0..511 timer, flip velocity by frame bits and (in horde)
+            // drop a knife at the post-movement enemy coordinates. ----
+            {
+                let e = &mut self.enemies[i];
+                e.move_timer -= 1;
+                e.x += e.vx;
+                e.y += e.vy;
+            }
+            let mut horde_drop_at: Option<(f32, f32)> = None;
+            if self.enemies[i].move_timer < 1 {
                 let r = self.rand();
                 let e = &mut self.enemies[i];
                 e.move_timer = ((r & 0xffff) >> 7) as i32;
@@ -1068,43 +1243,110 @@ impl Game {
                 } else {
                     e.vx = -e.vx;
                 }
-            } else {
-                self.enemies[i].move_timer -= 1;
+                if self.phase == Phase::Horde {
+                    horde_drop_at = Some((e.x, e.y));
+                }
+            }
+            if let Some((dx, dy)) = horde_drop_at {
+                self.spawn_pickup(assets, 1, 1, dx, dy);
             }
 
-            let e = &mut self.enemies[i];
-            // animation script timer
-            e.timer -= 1;
-            if e.timer <= 0 {
-                e.frame = (e.frame + 1) % ENEMY_ANIMS[e.etype].len();
-                e.timer = ENEMY_ANIMS[e.etype][e.frame].1 as i32;
+            // ---- animation script (FUN_21270: first call advances timer 0
+            // to record 0 and sets its duration) ----
+            {
+                let e = &mut self.enemies[i];
+                if !e.started {
+                    e.started = true;
+                    e.frame = 0;
+                    e.timer = ENEMY_ANIMS[e.etype][0].1 as i32;
+                } else {
+                    e.timer -= 1;
+                    if e.timer < 1 {
+                        e.frame = (e.frame + 1) % ENEMY_ANIMS[e.etype].len();
+                        e.timer = ENEMY_ANIMS[e.etype][e.frame].1 as i32;
+                    }
+                }
+                let (sidx, _) = ENEMY_ANIMS[e.etype][e.frame];
+                let sp = assets.nmy.get(sidx as usize).unwrap();
+                e.w = sp.w as f32;
+                e.h = sp.h as f32;
+                e.dx = sp.dx;
+                e.dy = sp.dy;
             }
-            let (sidx, _) = ENEMY_ANIMS[e.etype][e.frame];
-            let sp = assets.nmy.get(sidx as usize).unwrap();
-            e.w = sp.w as f32;
-            e.h = sp.h as f32;
-            e.dx = sp.dx;
-            e.dy = sp.dy;
-            e.x += e.vx;
-            e.y += e.vy;
-            // Original FUN_21308 full enemy sprite rect, then flips only
-            // velocity (no position clamp): left<0x11, right>0x12f, top<0x19,
-            // bottom >= 200 normal / 152 horde.
-            let left = e.x.floor() + sp.dx as f32;
-            let top = e.y.floor() + sp.dy as f32;
-            let right = left + sp.w as f32 - 2.0;
-            let bottom = top + sp.h as f32 - 2.0;
-            if left < 0x11 as f32 && e.vx < 0.0 { e.vx = -e.vx; }
-            if right > 0x12f as f32 && e.vx > 0.0 { e.vx = -e.vx; }
-            if top < 0x19 as f32 && e.vy < 0.0 { e.vy = -e.vy; }
-            let limit = if self.phase == Phase::Horde { 0x98 as f32 } else { 0xc8 as f32 };
-            if bottom >= limit && e.vy > 0.0 { e.vy = -e.vy; }
-            i += 1;
+
+            let full = self.enemy_full_rect(assets, i);
+            let (etype, hit, hp) = {
+                let e = &self.enemies[i];
+                (e.etype, e.hit, e.hp)
+            };
+            // Original condition: `(enemy.flags & 2) == 0 || enemy.hp > 0`.
+            let dying = hit && hp <= 0;
+
+            if !dying {
+                // Wall flips (original checks sprite box; flips velocity only,
+                // no position clamp).
+                {
+                    let e = &mut self.enemies[i];
+                    if full.x1 < 0x11 as f32 && e.vx < 0.0 { e.vx = -e.vx; }
+                    if full.x2 > 0x12f as f32 && e.vx > 0.0 { e.vx = -e.vx; }
+                    if full.y1 < 0x19 as f32 && e.vy < 0.0 { e.vy = -e.vy; }
+                    if full.y2 >= bottom_limit && e.vy > 0.0 { e.vy = -e.vy; }
+                }
+
+                let hit_main = Self::rects_overlap(&full, &r_hit);
+                let hit_ghost = g_hit
+                    .as_ref()
+                    .map(|g| Self::rects_overlap(&full, g))
+                    .unwrap_or(false);
+                let mut kill = false;
+                if hit_main {
+                    if etype == 2 {
+                        // Picus Vulgarus: FUN_2e350 only calls the Knife
+                        // handler FUN_2d7e8 when the C.A.G. flag (0x8) is
+                        // clear. It plays SFX 0x1b and decrements shields; if
+                        // shields becomes < 0 the racket death animation
+                        // starts and the enemy survives this frame (unless the
+                        // ghost paddle also overlaps).
+                        if self.cag_timer == 0 {
+                            self.sfx(27); // 0x1b Knife SFX
+                            self.shields -= 1;
+                            if self.shields < 0 {
+                                self.start_death();
+                                if !hit_ghost {
+                                    kill = false;
+                                } else {
+                                    kill = true;
+                                }
+                            } else {
+                                kill = true;
+                            }
+                        } else {
+                            kill = true;
+                        }
+                    } else {
+                        kill = true;
+                    }
+                } else if hit_ghost {
+                    kill = true;
+                }
+                if kill {
+                    self.remove_enemy_scored(i, assets);
+                    // index i now points to the next enemy
+                } else {
+                    i += 1;
+                }
+            } else {
+                // Shot/ball-killed enemy: no wall/paddle collision, detonates
+                // and scores/drops at its post-movement position.
+                self.remove_enemy_scored(i, assets);
+                // index i now points to next enemy
+            }
         }
     }
 
     fn ball_sprite_idx(&self, b: &Ball) -> usize {
-        let base = if b.transpa { 13 } else if self.power_active { 7 } else { 1 };
+        let transpa = b.transpa || b.transpa_draw;
+        let base = if transpa { 13 } else if self.power_active { 7 } else { 1 };
         base + b.size
     }
 
@@ -1123,6 +1365,37 @@ impl Game {
             left + sp.w as i32 - 2,
             top + sp.h as i32 - 2,
         )
+    }
+
+    /// Original FUN_2c6a0/0x2ca31 bounce-axis selection for a probe point
+    /// inside brick (col, row). Returns 1 to flip vy (point is closer to a
+    /// horizontal face) or 2 to flip vx (point is closer to a vertical face).
+    /// The brick is 16x8, so the y offset is doubled and both axes are
+    /// mirrored around the nearer edge before comparing.
+    fn brick_bounce_axis(px: i32, py: i32, col: i32, row: i32) -> u8 {
+        let x_local = px - (16 + col * 16);
+        let mut dx = x_local & 0xf;
+        if dx > 7 {
+            dx = 15 - dx;
+        }
+        let y_local = py - (24 + row * 8);
+        let mut dy = (y_local & 7) * 2;
+        if dy > 7 {
+            dy = 15 - dy;
+        }
+        if dx < dy { 2 } else { 1 }
+    }
+
+    /// Original FUN_2baf0 anti-stuck nudge after more than 0x14 consecutive
+    /// brick probe hits: x += +/-0x40 (4 px), y += 0x80 (8 px) with 50%
+    /// probability each, in 1/16-px units.
+    fn nudge_stuck_ball(&mut self, b: &mut Ball) {
+        if b.hit_count > 0x14 {
+            let r = self.rand();
+            if (r & 4) == 0 { b.x -= 4.0; } else { b.x += 4.0; }
+            let r = self.rand();
+            if (r & 0x10) != 0 { b.y += 8.0; }
+        }
     }
 
     fn horde_drop(&mut self, assets: &Assets, x: f32, y: f32) {
@@ -1177,19 +1450,39 @@ impl Game {
         }
     }
 
-    fn update_balls(&mut self, assets: &Assets, _inp: &GameInput) {
+    fn update_balls(&mut self, assets: &Assets, inp: &GameInput) {
         let mut bi = 0;
+        let mut released_one = false;
         while bi < self.balls.len() {
             if self.balls[bi].glued {
-                // Original glued branch (ball flag bit 0): y follows racket.y
-                // (rackets[2] << 4), x remains the stored offset from racket.x.
+                // Original glued branch (ball flag bit 0): y follows racket.y;
+                // x is stored relative to racket.x. Release checks mouse LMB,
+                // Space or C.A.G. flag and materialization flag clear, and
+                // releases at most one glued ball per frame (local_c). A ball
+                // released this frame does not move until the next update.
+                let press = inp.left_pressed || inp.space_pressed || self.cag_timer > 0;
+                let can_release = !self.racket_spawn_anim;
                 let b = &mut self.balls[bi];
+                b.transpa_draw = false;
                 b.x = self.racket_cx + b.glue_dx;
                 b.y = self.racket_cy;
+                if can_release && press && !released_one {
+                    b.glued = false;
+                    released_one = true;
+                }
                 bi += 1;
                 continue;
             }
             let mut b = self.balls[bi].clone();
+            // Capture the sprite choice made from flag bit 2 before the cutoff
+            // clears it; original keeps this frame's already-selected sprite.
+            b.transpa_draw = b.transpa;
+            // Original FUN_2baf0 clears the per-ball transparency flag at loop
+            // start (before movement) when the racket transpa flag is clear and
+            // the ball is already below y=0x980 (152 px).
+            if b.transpa && self.transpa_timer == 0 && b.y > 0x980 as f32 / 16.0 {
+                b.transpa = false;
+            }
             // Original moves once per frame in 1/16-px fixed point.
             b.x += b.vx;
             b.y += b.vy;
@@ -1199,12 +1492,6 @@ impl Game {
                b.y < 0.0 || b.y >= 0xdc1 as f32 / 16.0 {
                 self.balls.remove(bi);
                 continue;
-            }
-
-            // Once Transpa expires, balls below y=0x980 (152 px) immediately
-            // lose the bright-green/pass-through flag.
-            if b.transpa && self.transpa_timer == 0 && b.y > 0x980 as f32 / 16.0 {
-                b.transpa = false;
             }
 
             let (left, top, right, bottom) = self.ball_box(assets, &b);
@@ -1304,125 +1591,134 @@ impl Game {
                 }
             }
 
-            // Recompute the ball box after any paddle bounce.
-            let (left2, top2, right2, bottom2) = self.ball_box(assets, &b);
-
             // Bricks: original ball flag 0x02 (Transpa Ball) skips the whole
-            // brick+enemy collision block ("break nothing more for a while").
-            if !b.transpa && top2 < 24 + 16 * 8 && bottom2 >= 24 && left2 < 304 && right2 >= 16 {
-                let c0 = ((left2 - 16) as f32 / 16.0).floor() as i32;
-                let c1 = ((right2 - 16) as f32 / 16.0).floor() as i32;
-                let r0 = ((top2 - 24) as f32 / 8.0).floor() as i32;
-                let r1 = ((bottom2 - 24) as f32 / 8.0).floor() as i32;
-                let c0 = c0.clamp(0, 17);
-                let c1 = c1.clamp(0, 17);
-                let r0 = r0.clamp(0, 15);
-                let r1 = r1.clamp(0, 15);
+            // brick+enemy collision block. Otherwise FUN_2baf0 probes the
+            // leading-edge corners of the ball sprite box (three corners,
+            // dropping the trailing corner opposite the velocity) against
+            // FUN_2c6a0. The original never snaps the ball out of a brick:
+            // flipping the velocity changes which edge is probed next frame.
+            let mut skip_rest = false;
+            if !b.transpa {
+                let mut pts: [(i32, i32, bool); 4] = [
+                    (left, top, false),      // 0: top-left
+                    (right, top, false),     // 1: top-right
+                    (right, bottom, false),  // 2: bottom-right
+                    (left, bottom, false),   // 3: bottom-left
+                ];
+                if b.vy < 0.0 {
+                    pts[0].2 = true;
+                    pts[1].2 = true;
+                } else {
+                    pts[2].2 = true;
+                    pts[3].2 = true;
+                }
+                if b.vx < 0.0 {
+                    pts[0].2 = true;
+                    pts[3].2 = true;
+                } else if b.vx > 0.0 {
+                    pts[1].2 = true;
+                    pts[2].2 = true;
+                }
 
-                let mut overlaps: Vec<(usize, f32, f32)> = Vec::new();
-                for row in r0..=r1 {
-                    for col in c0..=c1 {
+                let mut last_col = -1i32;
+                let mut last_row = -1i32;
+                let mut results = [0u8; 4];
+                let mut zero_count = 0usize;
+                let mut nonzero_count = 0usize;
+
+                for i in 0..4usize {
+                    if !pts[i].2 {
+                        results[i] = 0;
+                        continue;
+                    }
+                    let (px, py) = (pts[i].0, pts[i].1);
+                    // FUN_2c6a0 only considers points strictly inside the
+                    // 16-row brick field (x 16..303, y 24..151).
+                    if !(px > 15 && px < 304 && py > 23 && py < 152) {
+                        results[i] = 0;
+                        zero_count += 1;
+                        continue;
+                    }
+                    let col = (px - 16) >> 4;
+                    let row = (py - 24) >> 3;
+                    let res: u8;
+                    if col == last_col && row == last_row {
+                        // FUN_2c6a0 caches the last brick cell so a second
+                        // probe point in the same brick does not hit it again,
+                        // but still contributes its bounce normal.
+                        res = Self::brick_bounce_axis(px, py, col, row);
+                    } else {
                         let idx = row as usize * 18 + col as usize;
-                        if self.cells[idx].btype == 0 { continue; }
-                        let bx1 = 16.0 + col as f32 * 16.0;
-                        let by1 = 24.0 + row as f32 * 8.0;
-                        if (right2 as f32) > bx1 && (left2 as f32) < bx1 + 16.0 &&
-                           (bottom2 as f32) > by1 && (top2 as f32) < by1 + 8.0 {
-                            overlaps.push((idx, bx1, by1));
+                        let bt = self.cells[idx].btype;
+                        if bt == 0 {
+                            results[i] = 0;
+                            zero_count += 1;
+                            continue;
                         }
+                        if bt == 0xf8 || bt == 0xf9 {
+                            self.teleport_ball(&mut b, idx);
+                            b.hit_count = b.hit_count.wrapping_add(1);
+                            self.nudge_stuck_ball(&mut b);
+                            // FUN_2c6a0 returns 3; FUN_2baf0 jumps straight to
+                            // the queue/draw stage (no bounce, no enemy check).
+                            skip_rest = true;
+                            break;
+                        }
+                        let high = (0x91..=0xff).contains(&bt);
+                        if high && self.power_active {
+                            // Lead ball destroys high bricks directly through
+                            // FUN_32840 and keeps flying; no brick sound.
+                            self.destroy_brick_force(assets, idx);
+                        } else {
+                            self.random_brick_sound(bt);
+                            self.hit_brick(assets, idx, self.power_active);
+                        }
+                        let kind = if (1..=0x90).contains(&bt) || (0xfa..=0xff).contains(&bt) {
+                            EffectKind::BrickSpark
+                        } else {
+                            EffectKind::WallSpark
+                        };
+                        // FUN_2c6a0 places the spark at the probe point.
+                        self.spawn_effect(kind, px as f32, py as f32, 0.0, 0.0);
+                        last_col = col;
+                        last_row = row;
+                        res = Self::brick_bounce_axis(px, py, col, row);
+                    }
+                    results[i] = res;
+                    if res == 0 {
+                        zero_count += 1;
+                    } else {
+                        b.hit_count = b.hit_count.wrapping_add(1);
+                        self.nudge_stuck_ball(&mut b);
+                        nonzero_count += 1;
                     }
                 }
 
-                if !overlaps.is_empty() {
-                    if self.power_active {
-                        // Original FUN_2c6a0: when racket byte1 flag 0x10
-                        // (Power Ball) is active, the entire post-collision
-                        // bounce block is skipped. The ball keeps its velocity
-                        // and cuts straight through bricks while destroying or
-                        // degrading every brick it overlaps this frame.
-                        // Teleporter cells still take precedence and abort the
-                        // brick pass for this frame (original result 3 branch).
-                        let teleport_idx = overlaps.iter().find_map(|&(idx, _, _)| {
-                            let bt = self.cells[idx].btype;
-                            if bt == 0xf8 || bt == 0xf9 { Some(idx) } else { None }
-                        });
-                        if let Some(idx) = teleport_idx {
-                            self.teleport_ball(&mut b, idx);
-                        } else {
-                            for (idx, bx1, by1) in overlaps {
-                                let btype = self.cells[idx].btype;
-                                if btype == 0 { continue; }
-                                let high_range = (0x91..=0xff).contains(&btype);
-                                // High bricks destroyed by the lead ball use the
-                                // direct FUN_32840 path without a KEMETA sound.
-                                if !high_range {
-                                    self.random_brick_sound(btype);
-                                }
-                                self.hit_brick(assets, idx, true);
-                                let is_breakable = (1..=0x90).contains(&btype);
-                                let kind = if high_range {
-                                    EffectKind::WallSpark
-                                } else if is_breakable {
-                                    EffectKind::BrickSpark
-                                } else {
-                                    EffectKind::WallSpark
-                                };
-                                self.spawn_effect(kind, bx1 + 8.0, by1 + 4.0, 0.0, 0.0);
-                            }
-                        }
-                    } else {
-                        // Normal ball: select the brick with the smallest
-                        // overlap extent (closest face), hit once, bounce and
-                        // snap outside the brick.
-                        let mut hit: Option<(usize, f32, f32, f32, f32)> = None;
-                        for (idx, bx1, by1) in overlaps {
-                            let ox = (right2 as f32).min(bx1 + 16.0) - (left2 as f32).max(bx1);
-                            let oy = (bottom2 as f32).min(by1 + 8.0) - (top2 as f32).max(by1);
-                            if hit.is_none() || ox.min(oy) < hit.as_ref().unwrap().3.min(hit.as_ref().unwrap().4) {
-                                hit = Some((idx, bx1, by1, ox, oy));
-                            }
-                        }
-                        if let Some((idx, bx1, by1, ox, oy)) = hit {
-                            let btype = self.cells[idx].btype;
-                            if btype == 0xf8 || btype == 0xf9 {
-                                self.teleport_ball(&mut b, idx);
-                            } else {
-                                let bounce_x = ox < oy;
-                                self.random_brick_sound(btype);
-                                let _destroyed = self.hit_brick(assets, idx, false);
-                                let is_breakable = (1..=0x90).contains(&btype) || (0xfa..=0xff).contains(&btype);
-                                let kind = if is_breakable { EffectKind::BrickSpark } else { EffectKind::WallSpark };
-                                self.spawn_effect(kind, bx1 + 8.0, by1 + 4.0, 0.0, 0.0);
-                                // Snap the exact ball box outside the brick so the same
-                                // cell cannot be hit again while overlapping.
-                                let (l3, t3, r3, btm3) = self.ball_box(assets, &b);
-                                if bounce_x {
-                                    b.vx = -b.vx;
-                                    if b.vx > 0.0 {
-                                        b.x += (bx1 + 16.0) - l3 as f32;
-                                    } else {
-                                        b.x -= (r3 as f32) - bx1;
-                                    }
-                                } else {
-                                    b.vy = -b.vy;
-                                    if b.vy > 0.0 {
-                                        b.y += (by1 + 8.0) - t3 as f32;
-                                    } else {
-                                        b.y -= (btm3 as f32) - by1;
-                                    }
-                                }
-                            }
+                if zero_count >= 2 {
+                    b.hit_count = 0;
+                }
+                if !self.power_active && !skip_rest {
+                    let mut flip_vx = false;
+                    let mut flip_vy = false;
+                    for &r in &results {
+                        match r {
+                            1 => flip_vy = true,
+                            2 => flip_vx = true,
+                            3 if nonzero_count == 1 => flip_vx = true,
+                            _ => {}
                         }
                     }
+                    if flip_vx { b.vx = -b.vx; }
+                    if flip_vy { b.vy = -b.vy; }
                 }
             }
 
-            // Enemies: Transpa Ball passes straight through them.
-            if !b.transpa {
-                let (l4, t4, r4, btm4) = self.ball_box(assets, &b);
+            // Enemies: Transpa Ball passes straight through them, and the
+            // teleporter early-out also skips this block for the frame.
+            if !b.transpa && !skip_rest {
                 let br = Rect {
-                    x1: l4 as f32, y1: t4 as f32,
-                    x2: r4 as f32, y2: btm4 as f32,
+                    x1: left as f32, y1: top as f32,
+                    x2: right as f32, y2: bottom as f32,
                 };
                 let mut ei = 0;
                 while ei < self.enemies.len() {
@@ -1430,23 +1726,29 @@ impl Game {
                     // (FUN_21354) against the full ball sprite box.
                     let er = self.enemy_hit_rect(assets, ei);
                     if Self::rects_overlap(&br, &er) {
-                        // Original enemy collision skips the bounce/velocity
-                        // adjustment when racket flag byte1 0x10 (Power Ball /
-                        // lead ball) is active: the ball passes through while
-                        // the enemy is destroyed. Otherwise the bounce axis is
-                        // chosen by frame bit 0x10, with a small vx speed kick.
+                        // Original sets enemy hp=0 and flag bit 2, adds
+                        // (ball.vx >> 4, ball.vy >> 4) in pixels to the enemy's
+                        // velocity, then (unless Power Ball is active) bounces.
+                        let units_x = (b.vx * 16.0).round() as i32;
+                        let units_y = (b.vy * 16.0).round() as i32;
+                        {
+                            let e = &mut self.enemies[ei];
+                            e.hp = 0;
+                            e.hit = true;
+                            e.vx += (units_x >> 4) as f32;
+                            e.vy += (units_y >> 4) as f32;
+                        }
                         if !self.power_active {
                             if (self.frame & 0x10) == 0 { b.vx = -b.vx; } else { b.vy = -b.vy; }
                             if b.vx == 0.0 {
                                 b.vx -= 4.0 / 16.0;
                             } else {
-                                let strength = if (self.frame & 1) != 0 { -2.0 } else { 2.0 };
-                                let delta = strength * 4.0 / 16.0;
-                                b.vx = b.vx.signum() * (b.vx.abs() + delta).clamp(0.25, 2.0);
+                                let strength = if (self.frame & 1) != 0 { -2 } else { 2 };
+                                b.vx = Self::adjust_ball_axis(b.vx, strength, true);
                             }
                         }
-                        self.remove_enemy_scored(ei, assets);
-                        break;
+                        // Original loops through all enemies; the hit enemy is
+                        // detonated/scored/dropped later in FUN_2e350.
                     }
                     ei += 1;
                 }
@@ -1493,7 +1795,8 @@ impl Game {
         if (0xfa..=0xff).contains(&btype) {
             let hp = flags >> 2;
             if hp <= 1 {
-                self.add_score(3);
+                // FUN_2c6a0 temporary-brick branch awards 2 << score_exp.
+                self.add_score(2);
                 let delay = [350, 350, 420, 490, 560, 630][(btype - 0xfa) as usize];
                 self.temp_respawns.push(TempRespawn { cell: idx, btype, timer: delay });
                 // Original FUN_32840 only clears the tile type byte; the low
@@ -1577,60 +1880,92 @@ impl Game {
                 self.shots.remove(si);
                 continue;
             }
-            let power = s.kind == 2;
+            let heavy = s.kind == 2;
             let mut consumed = false;
-            // bricks
-            let c0 = ((r.x1 - 16.0) / 16.0).floor().max(0.0) as i32;
-            let c1 = ((r.x2 - 16.0) / 16.0).floor().min(17.0) as i32;
-            let r0 = ((r.y1 - 24.0) / 8.0).floor().max(0.0) as i32;
-            let r1 = ((r.y2 - 24.0) / 8.0).floor().min(15.0) as i32;
-            for row in r0..=r1 {
-                for col in c0..=c1 {
-                    let idx = row as usize * 18 + col as usize;
-                    if self.cells[idx].btype == 0 { continue; }
-                    let bt = self.cells[idx].btype;
-                    if bt == 0xf8 || bt == 0xf9 { continue; }
-                    let bx1 = 16.0 + col as f32 * 16.0;
-                    let by1 = 24.0 + row as f32 * 8.0;
-                    if r.x1 < bx1 + 16.0 && r.x2 > bx1 && r.y1 < by1 + 8.0 && r.y2 > by1 {
+            // Enemies first, matching FUN_2cb00: full shot sprite rect
+            // (FUN_21308) against the enemy shrunk hitbox (FUN_21354).
+            let mut ei = 0;
+            while ei < self.enemies.len() {
+                let er = self.enemy_hit_rect(assets, ei);
+                if Self::rects_overlap(&r, &er) {
+                    // Original FUN_2cb00: mark enemy flag bit 2; kind 2 zeroes
+                    // hp, kind 1 subtracts 4, kind 0 subtracts 1; if hp < 1
+                    // add (shot vertical velocity >> 1) to enemy vy. Death and
+                    // scoring/drops happen later in FUN_2e350, not here.
+                    let knock = (s.vy as i32) >> 1;
+                    {
+                        let e = &mut self.enemies[ei];
+                        e.hit = true;
+                        if s.kind == 2 {
+                            e.hp = 0;
+                        } else {
+                            e.hp -= match s.kind { 0 => 1, 1 => 4, _ => 1 };
+                        }
+                        if e.hp < 1 {
+                            e.vy += knock as f32;
+                        }
+                    }
+                    if !heavy {
+                        // Non-heavy shot is consumed on the first enemy and
+                        // spawns the shot-impact effect at its box center
+                        // (scripts 0x4908c -> EffectKind::BrickSpark).
+                        let cx = ((r.x1 + r.x2) / 2.0).floor();
+                        let cy = ((r.y1 + r.y2) / 2.0).floor();
+                        self.spawn_effect(EffectKind::BrickSpark, cx, cy, 0.0, 0.0);
+                        consumed = true;
+                        break;
+                    }
+                    // Heavy shot pierces and keeps scanning all enemies.
+                }
+                ei += 1;
+            }
+            // Bricks, only if no enemy consumed the shot. FUN_2cb00 uses
+            // the shot's centre row and scans the brick columns covered by
+            // its x span left-to-right (not the full sprite rectangle).
+            if !consumed {
+                let cy = ((r.y1 + r.y2) * 0.5) as i32;
+                if cy > 0x17 && cy < 0x99 && r.x2 > 0xf as f32 && r.x1 < 0x131 as f32 {
+                    let row = (((cy - 24) >> 3).clamp(0, 15)) as usize;
+                    let c0 = (((r.x1 - 16.0) as i32) >> 4).clamp(0, 17);
+                    let c1 = (((r.x2 - 16.0) as i32) >> 4).clamp(0, 17);
+                    for col in c0..=c1 {
+                        let idx = row * 18 + col as usize;
+                        let bt = self.cells[idx].btype;
+                        if bt == 0 { continue; }
+                        if bt == 0xf8 || bt == 0xf9 {
+                            // FUN_2cb00 teleports a shot through the paired
+                            // teleporter, shifts it up by 8 px, and stops
+                            // scanning bricks for this frame.
+                            let dest = if bt == 0xf8 { self.tele_b } else { self.tele_a };
+                            if let Some(di) = dest {
+                                let src_x = 16.0 + col as f32 * 16.0;
+                                let src_y = 24.0 + row as f32 * 8.0;
+                                let dst_x = 16.0 + (di % 18) as f32 * 16.0;
+                                let dst_y = 24.0 + (di / 18) as f32 * 8.0;
+                                self.shots[si].x = s.x + (dst_x - src_x);
+                                self.shots[si].y = s.y + (dst_y - src_y) - 8.0;
+                            }
+                            break;
+                        }
+                        let bx1 = 16.0 + col as f32 * 16.0;
+                        let by1 = 24.0 + row as f32 * 8.0;
                         let is_breakable = (1..=0x90).contains(&bt) || (0xfa..=0xff).contains(&bt);
                         let effect_kind = if is_breakable { EffectKind::BrickSpark } else { EffectKind::WallSpark };
                         self.spawn_effect(effect_kind, bx1 + 8.0, by1 + 4.0, 0.0, 0.0);
-                        if power {
-                            // Heavy shot destroys any brick directly and keeps going.
+                        if heavy {
+                            // Heavy shot destroys any brick through FUN_32840
+                            // and keeps flying left-to-right through the row.
                             self.destroy_brick_force(assets, idx);
                             continue;
                         }
+                        self.random_brick_sound(bt);
                         self.hit_brick(assets, idx, false);
+                        // Original FUN_2cb00 continues scanning all covered
+                        // columns and removes the shot after the loop, so a
+                        // wide shot can hit multiple adjacent bricks.
                         consumed = true;
-                        break;
+                        continue;
                     }
-                }
-                if consumed { break; }
-            }
-            if !consumed {
-                // enemies: original shot rect (FUN_21308 full) vs enemy
-                // shrunk hitbox (FUN_21354).
-                let mut ei = 0;
-                while ei < self.enemies.len() {
-                    let er = self.enemy_hit_rect(assets, ei);
-                    if Self::rects_overlap(&r, &er) {
-                        let (ebx, eby) = self.enemy_center(ei);
-                        let dmg = match s.kind { 0 => 1, 1 => 4, _ => 100 };
-                        let killed = self.damage_enemy(ei, dmg, assets);
-                        if !killed {
-                            self.spawn_effect(EffectKind::WallSpark, ebx, eby, 0.0, 0.0);
-                        }
-                        if power {
-                            // Heavy shot pierces enemies; if killed the index
-                            // now points to the next enemy, else advance.
-                            if !killed { ei += 1; }
-                            continue;
-                        }
-                        consumed = true;
-                        break;
-                    }
-                    ei += 1;
                 }
             }
             if consumed {
@@ -1641,30 +1976,27 @@ impl Game {
         }
     }
 
-    fn damage_enemy(&mut self, ei: usize, dmg: i32, assets: &Assets) -> bool {
-        self.enemies[ei].hp -= dmg;
-        if self.enemies[ei].hp <= 0 {
-            self.remove_enemy_scored(ei, assets);
-            return true;
-        }
-        false
-    }
-
-    /// Returns true if the game is over due to a fatal spell (Knife).
+    /// Applies pickups; a fatal Knife starts the racket death animation via
+    /// FUN_2b8cc (lives are deducted after the animation in update_play).
     fn update_pickups(&mut self, assets: &Assets, _inp: &GameInput) -> bool {
         // Original pickup handler uses the full racket sprite box (FUN_21308)
         // and the pickup's current animated sprite full box.
         let r_rect = self.racket_full_rect(assets);
         let speed = if self.phase == Phase::Normal { 1.0 } else { 2.0 };
-        let can_collect = !self.racket_spawn_anim && !self.death_anim;
         let mut i = 0;
         while i < self.pickups.len() {
             let (spell, strength, frame, x, y) = {
                 let p = &mut self.pickups[i];
-                p.timer -= 1;
-                if p.timer <= 0 {
-                    p.frame = (p.frame + 1) % SPELL_ICONS[p.spell].len();
-                    p.timer = SPELL_ICONS[p.spell][p.frame].1 as i32;
+                if !p.started {
+                    p.started = true;
+                    p.frame = 0;
+                    p.timer = SPELL_ICONS[p.spell][0].1 as i32;
+                } else {
+                    p.timer -= 1;
+                    if p.timer < 1 {
+                        p.frame = (p.frame + 1) % SPELL_ICONS[p.spell].len();
+                        p.timer = SPELL_ICONS[p.spell][p.frame].1 as i32;
+                    }
                 }
                 p.y += speed;
                 let (sidx, _) = SPELL_ICONS[p.spell][p.frame];
@@ -1681,13 +2013,14 @@ impl Game {
             let (sidx, _) = SPELL_ICONS[spell][frame];
             let sp = assets.spell.get(sidx as usize).unwrap();
             let pr = Self::full_sprite_rect(sp, x, y);
+            // Original FUN_2d470 re-checks the racket spawn/death flags inside
+            // the loop for each pickup, and invokes the spell handler before
+            // awarding the pickup's 2-point score.
+            let can_collect = !self.racket_spawn_anim && !self.death_anim;
             if can_collect && y < 0xc3 as f32 && Self::rects_overlap(&pr, &r_rect) {
                 self.pickups.remove(i);
+                self.apply_spell(assets, spell, strength);
                 self.add_score(2);
-                let fatal = self.apply_spell(assets, spell, strength);
-                if fatal {
-                    return self.lose_life(assets);
-                }
                 continue;
             }
             i += 1;
@@ -1702,7 +2035,7 @@ impl Game {
         // its own KESPLxx sound from KE_MAIN.DIG (id list read from each
         // FUN_0002dxxx prologue). Interrogation (21) recurses and plays only
         // the selected spell's sound.
-        if spell != 21 {
+        if spell != 21 && spell != 1 {
             self.sfx(SPELL_SFX[spell]);
         }
         match spell {
@@ -1713,19 +2046,40 @@ impl Game {
             }
             1 => { // Knife: removes a shield; with no shield/cage-down, kills racket
                 if self.cag_timer == 0 || self.shields > 0 {
+                    // Original FUN_2d7e8 plays SFX 0x1b only inside this guard.
+                    self.sfx(SPELL_SFX[1]);
                     self.shields -= 1;
                     if self.shields < 0 {
-                        self.shields = 0;
+                        self.start_death();
                         return true;
                     }
                 }
             }
             2 => { // Multiplier: score exponent + strength
-                self.score_exp = (self.score_exp + s).min(15);
+                // Original stores a 16-bit signed exponent and masks to 5 bits
+                // when computing score; do not clamp to 15.
+                self.score_exp = (self.score_exp as i16).wrapping_add(s as i16) as i32;
             }
             3 => { // Bier (inverted controls for 64*strength frames)
                 if self.cag_timer == 0 {
                     let add = s * 64;
+                    if self.invert_timer == 0 && self.pointer_valid {
+                        // Original first-activation immediately re-seats the
+                        // racket at (min_x+max_x)-pointer_x, pointer_y, clamped.
+                        let sp = assets.rack.get((9 + self.racket_size.clamp(0, 12)) as usize).unwrap();
+                        let span = (sp.w as i32 - 2).max(0);
+                        let half = (span >> 1) as f32;
+                        let min_x = LEFT + half;
+                        let max_x = RIGHT - half;
+                        let jetpack = self.reactor;
+                        let min_y = if jetpack { 0x18 as f32 } else { 0xbc as f32 };
+                        let max_y = 0xbc as f32;
+                        let px = self.pointer_x.clamp(min_x, max_x);
+                        let py = self.pointer_y.clamp(min_y, max_y);
+                        let mirrored = (min_x + max_x) - px;
+                        self.racket_cx = mirrored.clamp(min_x, max_x).round();
+                        self.racket_cy = py.clamp(min_y, max_y).round();
+                    }
                     self.invert_timer += add;
                 }
             }
@@ -1744,7 +2098,8 @@ impl Game {
                     // the racket's queue coordinates, unglued.
                     self.balls.push(Ball {
                         x: self.racket_cx, y: self.racket_cy, vx: INIT_VX, vy: INIT_VY,
-                        size: 0, glued: false, glue_dx: 0.0, transpa: false,
+                        size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0,
+                        transpa_draw: false,
                     });
                 }
             }
@@ -1756,20 +2111,43 @@ impl Game {
             }
             10 => { // Speed Ball: +/- strength*4 (1/16 px) on vx & vy
                 if s > 0 {
-                    for b in self.balls.iter_mut() { Self::adjust_ball_speed(b, s as f32 * 0.25); }
+                    for b in self.balls.iter_mut() { Self::adjust_ball_speed(b, s); }
                 }
             }
             11 => { // Slow Ball
-                for b in self.balls.iter_mut() { Self::adjust_ball_speed(b, -(s as f32) * 0.25); }
+                for b in self.balls.iter_mut() { Self::adjust_ball_speed(b, -s); }
             }
             12 => { // C.A.G.: auto-guidance for strength*1024 frames
                 self.cag_timer = s * 1024;
+                if self.invert_timer > 0 {
+                    // Original clears the Bier flag and re-seats the racket
+                    // at (min_x+max_x)-pointer_x, pointer_y, clamped.
+                    if self.pointer_valid {
+                        let sp = assets.rack.get((9 + self.racket_size.clamp(0, 12)) as usize).unwrap();
+                        let span = (sp.w as i32 - 2).max(0);
+                        let half = (span >> 1) as f32;
+                        let min_x = LEFT + half;
+                        let max_x = RIGHT - half;
+                        let jetpack = self.reactor;
+                        let min_y = if jetpack { 0x18 as f32 } else { 0xbc as f32 };
+                        let max_y = 0xbc as f32;
+                        let px = self.pointer_x.clamp(min_x, max_x);
+                        let py = self.pointer_y.clamp(min_y, max_y);
+                        let mirrored = (min_x + max_x) - px;
+                        self.racket_cx = mirrored.clamp(min_x, max_x).round();
+                        self.racket_cy = py.clamp(min_y, max_y).round();
+                    }
+                }
                 self.invert_timer = 0;
                 self.cage_timer = 0;
             }
             13 => { // Reactor: vertical racket movement + rocket motor flame
-                self.reactor = true;
-                self.racket_cy = 0xbc as f32;
+                // Horde init already sets the rocket-motor flag (without
+                // widening bounds), so catching Reactor in horde does nothing.
+                if self.phase != Phase::Horde && !self.reactor {
+                    self.reactor = true;
+                    self.racket_cy = 0xbc as f32;
+                }
             }
             14 => { // Cage: freezes racket for strength*32 frames
                 if self.cag_timer == 0 {
@@ -1827,8 +2205,11 @@ impl Game {
                 self.weapon = Some(Weapon { kind: 1, cooldown_total: 6, cooldown: 6, max_shots: 3, speed: 4.0 });
             }
             27 => { // Dynamite: kills every enemy on screen
-                while !self.enemies.is_empty() {
-                    self.remove_enemy_scored(0, assets);
+                // Original zeroes every enemy's hp and sets hit flag bit 2;
+                // FUN_2e350 detonates/scores/drops them later this frame.
+                for e in self.enemies.iter_mut() {
+                    e.hp = 0;
+                    e.hit = true;
                 }
             }
             _ => {}
@@ -1836,13 +2217,31 @@ impl Game {
         false
     }
 
-    fn adjust_ball_speed(b: &mut Ball, delta: f32) {
-        let mut sx = if b.vx < 0.0 { -1.0 } else { 1.0 };
-        let mut sy = if b.vy < 0.0 { -1.0 } else { 1.0 };
-        if b.vx == 0.0 { sx = 1.0; }
-        if b.vy == 0.0 { sy = 1.0; }
-        b.vx = sx * (b.vx.abs() + delta).clamp(0.25, 2.0);
-        b.vy = sy * (b.vy.abs() + delta).clamp(0.25, 2.5);
+    /// Original FUN_2c5bc axis adjustment in 1/16-px fixed-point units.
+    /// `strength` follows DAT_4ae1c: positive for speed-up, negative for slow.
+    fn adjust_ball_axis(value: f32, strength: i32, is_vx: bool) -> f32 {
+        let mut u = value * 16.0;
+        let limit = if is_vx { 32.0 } else { 40.0 };
+        if is_vx {
+            if u < 1.0 {
+                // Original vx path only adjusts when u < 0; u == 0 stays 0.
+                if u < 0.0 {
+                    u = (u - strength as f32 * 4.0).clamp(-limit, -4.0);
+                }
+            } else {
+                u = (u + strength as f32 * 4.0).clamp(4.0, limit);
+            }
+        } else if u < 1.0 {
+            u = (u - strength as f32 * 4.0).clamp(-limit, -4.0);
+        } else {
+            u = (u + strength as f32 * 4.0).clamp(4.0, limit);
+        }
+        u / 16.0
+    }
+
+    fn adjust_ball_speed(b: &mut Ball, strength: i32) {
+        b.vx = Self::adjust_ball_axis(b.vx, strength, true);
+        b.vy = Self::adjust_ball_axis(b.vy, strength, false);
     }
 
     fn update_temp_respawns(&mut self) {
@@ -1871,50 +2270,15 @@ impl Game {
         }
     }
 
-    /// Original enemy/paddle interaction (FUN_0002e350):
-    /// enemy full rect (FUN_21308) vs racket shrunk rect (FUN_21354); ghost
-    /// paddle uses its own shrunk rect. Type 2 (Picus Vulgarus) removes a
-    /// shield first unless C.A.G. is active; otherwise it kills the enemy.
-    fn process_enemy_paddle_collisions(&mut self, assets: &Assets) -> GameStatus {
-        let r_hit = self.racket_hit_rect(assets);
-        let g_hit = self.ghost_hit_rect(assets);
-        let mut i = 0;
-        while i < self.enemies.len() {
-            let full = self.enemy_full_rect(assets, i);
-            let hit_main = Self::rects_overlap(&full, &r_hit);
-            let hit_ghost = self.spectre && Self::rects_overlap(&full, &g_hit);
-            if hit_main {
-                let etype = self.enemies[i].etype;
-                if etype == 2 {
-                    // Picus Vulgarus: dangerous, takes a shield or a life.
-                    // Original enemy update calls Knife only when C.A.G. flag
-                    // 0x8 is inactive; while C.A.G. is active no shield is lost.
-                    if self.cag_timer == 0 {
-                        self.shields -= 1;
-                    }
-                    if self.shields < 0 {
-                        self.shields = 0;
-                        self.enemies.remove(i);
-                        if self.lose_life(assets) {
-                            return GameStatus::GameOver;
-                        }
-                        return GameStatus::Continue;
-                    }
-                }
-                self.remove_enemy_scored(i, assets);
-                continue;
-            } else if hit_ghost {
-                self.remove_enemy_scored(i, assets);
-                continue;
-            }
-            i += 1;
-        }
-        GameStatus::Continue
-    }
-
     fn enemy_center(&self, i: usize) -> (f32, f32) {
+        // Original FUN_2e350 explosion center from the full sprite box:
+        // ((left+right)>>1, (bottom+top+10)>>1) with integer coordinates.
         let e = &self.enemies[i];
-        (e.x + e.dx as f32 + e.w * 0.5, e.y + e.dy as f32 + e.h * 0.5)
+        let left = e.x.floor() as i32 + e.dx as i32;
+        let top = e.y.floor() as i32 + e.dy as i32;
+        let right = left + e.w as i32 - 2;
+        let bottom = top + e.h as i32 - 2;
+        (((left + right) >> 1) as f32, ((top + bottom + 10) >> 1) as f32)
     }
 
     // ------------------------------------------------------------ horde
@@ -1947,8 +2311,10 @@ impl Game {
         self.racket_spawn_step = 0;
         self.racket_spawn_timer = 4;
         self.death_anim = false;
+        self.death_complete = false;
         self.death_step = 0;
         self.death_timer = 4;
+        self.idle_timer_ms = 0.0;
         self.shield_anim_frame = 0;
         self.shield_anim_timer = 3;
         self.score_exp = 0;
@@ -1963,47 +2329,6 @@ impl Game {
         self.sfx(35); // KERAKBIR
     }
 
-    fn update_horde(&mut self, assets: &Assets, inp: &GameInput) -> GameStatus {
-        self.update_racket(assets, inp);
-        self.update_weapon(assets, inp);
-        // spawn enemies while some of the remaining count is not yet on screen
-        if self.horde_remaining > self.enemies.len() {
-            let interval = [120,110,100,90,80,70][self.horde_ordinal.saturating_sub(1).min(5)];
-            self.horde_spawn_timer -= 1;
-            if self.horde_spawn_timer == 22 {
-                self.spawn_effect(EffectKind::DoorRocketBoss, 144.0, 16.0, 0.0, 0.0);
-            }
-            if self.horde_spawn_timer <= 0 {
-                self.horde_spawn_timer = interval;
-                // Original horde drops a knife pickup at (160,32) on every
-                // spawn cycle (even if the enemy spawn is full at 8).
-                self.spawn_pickup(assets, 1, 1, 160.0, 32.0);
-                if self.enemies.len() < 8 {
-                    let mut etype = self.rand_range(8) as usize;
-                    if etype == 5 { etype = 0; }
-                    self.spawn_enemy(assets, etype, 160.0, 16.0);
-                }
-            }
-        }
-        // move enemies & collision with paddle/shots handled after
-        self.update_enemies(assets);
-        self.update_shots(assets);
-
-        // enemy-paddle collisions
-        if let GameStatus::GameOver = self.process_enemy_paddle_collisions(assets) {
-            return GameStatus::GameOver;
-        }
-
-        if self.update_pickups(assets, inp) {
-            return GameStatus::GameOver;
-        }
-
-        if self.horde_remaining == 0 && self.pickups.is_empty() {
-            return self.advance_after_clear(assets);
-        }
-        GameStatus::Continue
-    }
-
     // ------------------------------------------------------------ boss
     fn start_boss(&mut self, _assets: &Assets, boss_id: usize) {
         self.phase = Phase::Boss;
@@ -2011,6 +2336,7 @@ impl Game {
         self.intro_frame = 0;
         self.racket_spawn_anim = false;
         self.death_anim = false;
+        self.death_complete = false;
         self.effects.clear();
         self.temp_respawns.clear();
         self.boss_id = boss_id.clamp(1, 6);
@@ -2024,6 +2350,7 @@ impl Game {
         self.boss_hp = max_hp;
         self.player_hp = 100; // DAT_4b366
         self.boss_bullets.clear();
+        self.boss_player_x = 4.0;
         self.boss_player_y = 82.0; // original initial pos 0x52
         self.boss_recoil = 0;
         self.boss_fire_cool = false;
@@ -2037,9 +2364,12 @@ impl Game {
         self.boss_head_sprite = 28;
         self.boss_prev_player_hp = 100;
         self.boss_prev_boss_hp = max_hp;
-        self.boss_end_timer = 0;
-        self.boss_explode_timer = 0;
+        self.boss_end_timer = 3800.0; // original boss-screen init sets 0xed8
+        self.boss_explode_timer = 0.0;
         self.boss_end_state = 0;
+        self.boss_flash = 0;
+        self.boss_flash_draw = 0;
+        self.boss_fade = 0.0;
         self.balls.clear();
         self.shots.clear();
         self.pickups.clear();
@@ -2062,7 +2392,10 @@ impl Game {
     fn spawn_boss_bullet(&mut self, owner: u8, damage: i32, x: f32, y: f32, vx: f32, vy: f32) {
         if self.boss_bullets.len() >= 24 { return; }
         self.boss_bullets.push(BossBullet {
-            x, y, vx, vy, owner, damage, frame: 0, timer: 4,
+            // Original FUN_2a678 starts timer=0; the first FUN_21270 update
+            // sets the first script duration (4 frames). +1 gives the same
+            // 4-frame display span with this decrement-after-move update.
+            x, y, vx, vy, owner, damage, frame: 0, timer: 5,
         });
     }
 
@@ -2081,142 +2414,280 @@ impl Game {
         Rect { x1, y1, x2: x1 + sp.w as f32, y2: y1 + sp.h as f32 }
     }
 
+    /// Owner-1 (boss projectile) vs player-ship collision in FUN_2a2c8 adds 8
+    /// to the bullet x before calling FUN_2153c (`add edx,8` at 0x2a51e):
+    /// the ship test box is therefore the normal full sprite rect shifted +8.
+    fn boss_bullet_ship_rect(b: &BossBullet, assets: &Assets) -> Rect {
+        let mut r = Self::boss_bullet_rect(b, assets);
+        r.x1 += 8.0;
+        r.x2 += 8.0;
+        r
+    }
+
     fn spawn_boss_explosion(&mut self, x: f32, y: f32, vx: f32, vy: f32) {
         self.spawn_effect(EffectKind::BossExplosion, x, y, vx, vy);
     }
 
     fn update_boss(&mut self, assets: &Assets, inp: &GameInput) -> GameStatus {
-        // Player ship movement (original x is locked at 4; y follows mouse/arrows 16..149)
-        let mut ty = self.boss_player_y;
-        if inp.mouse_valid {
-            ty = inp.mouse_y;
-        } else {
-            if inp.up_arrow { ty -= 4.0; }
-            if inp.down_arrow { ty += 4.0; }
-        }
-        self.boss_player_y = ty.round().clamp(16.0, 149.0);
-        if self.boss_recoil < 0 { self.boss_recoil += 1; }
+        let dt = self.frame_dt_ms;
 
+        // Original boss screen initialization (routine at 0x29800, missed by
+        // the decompiler) installs pointer bounds via
+        // 1e81c(4, 16, 4, 149): x is locked to 4 and y is bounded 16..149,
+        // with initial position 1e854(4, 82). The ship therefore only moves
+        // vertically. While the player is dead FUN_29da0 freezes the pointer.
+        self.boss_player_x = 4.0;
+        if self.player_hp > 0 && inp.mouse_valid {
+            self.boss_player_y = inp.mouse_y.round().clamp(16.0, 149.0);
+        }
+
+        // 1. Boss head state machine / firing (FUN_2a6ec). New boss bullets
+        // enter the projectile array before FUN_2a2c8 moves them this frame.
+        self.update_boss_head();
+
+        // 2. All projectiles move / collide / animate (FUN_2a2c8).
+        self.update_boss_bullets(assets);
+
+        // 3. Player ship movement / recoil / firing (FUN_2a018). Player
+        // bullets spawned here do not move until the next frame.
+        self.update_boss_player(inp);
+
+        // 4. Explosion effects update (FUN_2dfc0).
+        self.update_effects();
+
+        // 5. Boss win/lose transition detection (FUN_299b8). It checks the
+        // previous HUD hp values before FUN_29da0 updates them.
         if self.boss_end_state == 0 {
-            // Firing: LMB/Space = slow single heavy (damage 4, vx 4);
-            // RMB = rapid double light (2 x damage 1, vx 6, vy +/-1.5)
-            if self.boss_fire_cool {
-                self.boss_fire_cool = false;
-            } else if self.player_hp > 0 {
-                if inp.left_pressed || inp.space_pressed {
-                    // original bullet starts at mouse (4, player_y)
-                    self.spawn_boss_bullet(0, 4, 4.0, self.boss_player_y, 4.0, 0.0);
-                    self.boss_recoil = -7;
-                    self.boss_fire_cool = true;
-                    self.sfx(42); // KEFIRCAN
-                } else if inp.right_pressed {
-                    self.spawn_boss_bullet(0, 1, 4.0, self.boss_player_y, 6.0, 1.5);
-                    self.spawn_boss_bullet(0, 1, 4.0, self.boss_player_y, 6.0, -1.5);
-                    self.boss_recoil = -4;
-                    self.boss_fire_cool = true;
-                    self.sfx(42);
-                }
-            }
-
-            // Boss head animation / firing state machine (FUN_2a6ec)
-            if self.boss_hp <= 0 {
-                self.boss_head_sprite = 28;
-            } else {
-                let mut open_frame = false;
-                if self.boss_mouth_timer > 0 {
-                    self.boss_mouth_timer -= 1;
-                    if self.boss_mouth_timer <= 0 { open_frame = true; }
-                } else {
-                    open_frame = true;
-                }
-                if open_frame {
-                    self.boss_head_sprite = 28;
-                    self.boss_spacing_timer -= 1;
-                    if self.boss_spacing_timer <= 0 {
-                        self.boss_spacing_timer = 7;
-                        // Aim at player (mouse x locked at 4) with +/-30 jitter in original units
-                        let jitter = self.rand_range(61) as i32 - 30;
-                        let vx = -6.0; // ((4-246)*16/40)/16
-                        let vy = ((self.boss_player_y - 86.0) + jitter as f32) / 40.0;
-                        self.spawn_boss_bullet(1, self.boss_shot_damage, 246.0, 86.0, vx, vy);
-                        self.boss_burst_shots_left -= 1;
-                        if self.boss_burst_shots_left < 1 {
-                            self.boss_cycle_timer -= 2;
-                            self.boss_mouth_timer = self.boss_cycle_timer;
-                            self.boss_bursts_left -= 1;
-                            self.boss_burst_shots_left = self.boss_burst_count;
-                            if self.boss_bursts_left < 1 {
-                                self.boss_bursts_left = 15;
-                                self.boss_burst_count += 1;
-                            }
-                        }
-                    }
-                } else {
-                    self.boss_head_sprite = if self.boss_mouth_timer < 15
-                        || self.boss_cycle_timer - 20 < self.boss_mouth_timer { 27 } else { 26 };
-                }
+            if self.player_hp < 1 && self.boss_prev_player_hp > 0 {
+                self.boss_end_state = 2;
+                self.boss_end_timer = 3800.0; // 0xed8 ms
+                self.boss_explode_timer = 0.0;
+                self.sfx(34); // 0x22 KERAKDET
+            } else if self.boss_hp < 1 && self.boss_prev_boss_hp > 0 {
+                self.boss_end_state = 1;
+                self.boss_end_timer = 2500.0; // 0x9c4 ms
+                self.boss_explode_timer = 0.0;
+                self.sfx(32); // 0x20 KESPLDYN
+                self.boss_fade = 1.0; // original palette fade-in from black (1dfd0,2)
             }
         }
 
-        // Update/draw-collision for all projectiles
+        // 6. FUN_29da0: clamp hp, update bars/flash/sfx/feedback, decay flash.
+        self.boss_hud_feedback();
+
+        // 7. End sequence timers/explosions (milliseconds, using real dt).
+        if self.boss_end_state != 0 {
+            if self.boss_end_state == 1 && self.boss_fade > 0.0 {
+                // Original palette fade step is 2/255 per frame.
+                self.boss_fade = (self.boss_fade - 2.0 / 255.0).max(0.0);
+            }
+            self.boss_explode_timer -= dt;
+            self.boss_end_timer -= dt;
+            if self.boss_explode_timer < 1.0 {
+                if self.boss_hp < 1 {
+                    // Two explosions near the monster's mouth: 262/86 +/-30.
+                    for _ in 0..2 {
+                        let yj = (self.rand_range(61) as i32 - 30) as f32;
+                        let xj = (self.rand_range(61) as i32 - 30) as f32;
+                        self.spawn_boss_explosion(262.0 + xj, 86.0 + yj, 0.0, 0.0);
+                    }
+                    self.boss_explode_timer = 66.0; // 0x42 ms
+                } else {
+                    // Player ship death explosion: pointer_x+4, pointer_y+8
+                    // with +/-16 jitter; original draws y jitter first.
+                    let yj = (self.rand_range(33) as i32 - 16) as f32;
+                    let xj = (self.rand_range(33) as i32 - 16) as f32;
+                    let x = 4.0 + 4.0 + xj;
+                    let y = self.boss_player_y.round() + 8.0 + yj;
+                    self.spawn_boss_explosion(x, y, 0.0, 0.0);
+                    self.boss_explode_timer = 500.0; // 0x1f4 ms
+                }
+            }
+            if self.boss_end_timer < 1.0 {
+                if self.boss_hp < 1 {
+                    // Win: (5000/100)*remaining_player_hp + 5000.
+                    let bonus = (5000 / 100) * self.player_hp.max(0) as u32 + 5000;
+                    self.score = self.score.wrapping_add(bonus);
+                    if self.score > self.highscore {
+                        self.highscore = self.score;
+                    }
+                    // FUN_00013fec uses level_counter/10: after a normal boss
+                    // this equals the boss ordinal; on the hidden checkpoint-6
+                    // bonus boss the counter is clamped to 59, so it yields 5.
+                    let cp_group = ((self.level_index + 1) / 10).min(6);
+                    self.checkpoint = cp_group;
+                    self.generated_code = Some(Self::checkpoint_code(self.lives, cp_group * 10));
+                    return self.advance_after_clear(assets);
+                } else {
+                    // Player died and boss survived the end sequence.
+                    return GameStatus::GameOver;
+                }
+            }
+        }
+        // Original FUN_299b8 checks win (`b340 < 1 && boss_hp < 1`) before
+        // Escape; Escape during the fight/end sequence returns failure only
+        // while the end timer has not fallen below -1.
+        if inp.escape_pressed && self.boss_end_timer > -1.0 {
+            return GameStatus::GameOver;
+        }
+        GameStatus::Continue
+    }
+
+    fn update_boss_head(&mut self) {
+        if self.boss_hp < 1 {
+            self.boss_head_sprite = 28;
+            return;
+        }
+        // FUN_2a6ec decrements mouth timer every frame; <=0 opens the mouth
+        // (head sprite 28, spacing/burst counter updates).
+        self.boss_mouth_timer -= 1;
+        if self.boss_mouth_timer < 1 {
+            self.boss_head_sprite = 28;
+            self.boss_spacing_timer -= 1;
+            if self.boss_spacing_timer < 1 {
+                self.boss_spacing_timer = 7;
+                // Pointer x is bounded to 4..4 by the boss screen's 1e81c call.
+                let px = 4i32;
+                let py = self.boss_player_y.round() as i32;
+                let jitter = self.rand_range(61) as i32 - 30;
+                let vx_units = ((px - 246) * 16) / 40;
+                let vy_units = ((py - 86 + jitter) * 16) / 40;
+                let vx = vx_units as f32 / 16.0;
+                let vy = vy_units as f32 / 16.0;
+                self.spawn_boss_bullet(1, self.boss_shot_damage, 246.0, 86.0, vx, vy);
+                if self.player_hp > 0 {
+                    self.sfx(44); // 0x2c
+                }
+                self.boss_burst_shots_left -= 1;
+                if self.boss_burst_shots_left < 1 {
+                    self.boss_cycle_timer -= 2;
+                    self.boss_mouth_timer = self.boss_cycle_timer;
+                    self.boss_bursts_left -= 1;
+                    self.boss_burst_shots_left = self.boss_burst_count;
+                    if self.boss_bursts_left < 1 {
+                        self.boss_bursts_left = 15;
+                        self.boss_burst_count += 1;
+                    }
+                }
+            }
+        } else {
+            // Closed-mouth selection: sprite 27 if mouth < 15 or
+            // mouth > cycle-20, otherwise sprite 26.
+            self.boss_head_sprite = if self.boss_mouth_timer < 15
+                || self.boss_cycle_timer - 20 < self.boss_mouth_timer { 27 } else { 26 };
+        }
+    }
+
+    fn update_boss_player(&mut self, inp: &GameInput) {
+        if self.boss_recoil < 0 {
+            self.boss_recoil += 1;
+        }
+        if self.player_hp <= 0 {
+            return;
+        }
+        // Only up/down arrows adjust the remaining pointer coordinate.
+        if inp.up_arrow { self.boss_player_y -= 4.0; }
+        if inp.down_arrow { self.boss_player_y += 4.0; }
+        self.boss_player_x = 4.0;
+        self.boss_player_y = self.boss_player_y.round().clamp(16.0, 149.0);
+
+        if self.boss_fire_cool {
+            self.boss_fire_cool = false;
+            return;
+        }
+        let heavy = inp.left_pressed || inp.space_pressed;
+        let light = inp.right_pressed || inp.ctrl_pressed;
+        if heavy {
+            let px = 4.0;
+            let py = self.boss_player_y;
+            self.spawn_boss_bullet(0, 4, px, py, 4.0, 0.0);
+            self.boss_recoil = -7;
+            self.boss_fire_cool = true;
+            self.sfx(42); // 0x2a KEFIRCAN
+        } else if light {
+            let px = 4.0;
+            let py = self.boss_player_y;
+            self.spawn_boss_bullet(0, 1, px, py, 6.0, 1.5);
+            self.spawn_boss_bullet(0, 1, px, py, 6.0, -1.5);
+            self.boss_recoil = -4;
+            self.boss_fire_cool = true;
+            self.sfx(42);
+        }
+    }
+
+    fn update_boss_bullets(&mut self, assets: &Assets) {
         let mut i = 0;
         while i < self.boss_bullets.len() {
             let mut b = self.boss_bullets[i].clone();
+            // Original moves in fixed-point 1/16 px by vx/vy units.
             b.x += b.vx;
             b.y += b.vy;
             if b.timer > 0 {
                 b.timer -= 1;
                 if b.timer <= 0 {
-                    if b.owner == 0 { b.frame = (b.frame + 1) % 2; }
+                    if b.owner == 0 {
+                        b.frame = (b.frame + 1) % 2;
+                    }
                     b.timer = 4;
                 }
             }
-            // bounds (original: x in -16..336, y in -16..216)
-            if b.x < -16.0 || b.x > 336.0 || b.y < -16.0 || b.y > 216.0 {
+            // Bounds: original tests (x>>4) in -16..336 and (y>>4) in -16..216
+            // inclusive; out-of-bounds projectiles are removed silently.
+            let px = b.x.floor() as i32;
+            let py = b.y.floor() as i32;
+            if px < -16 || px > 336 || py < -16 || py > 216 {
                 self.boss_bullets.remove(i);
                 continue;
             }
             let br = Self::boss_bullet_rect(&b, assets);
             if b.owner == 0 {
-                // Original FUN_2153c on boss head sprite26 at (246,70) with
-                // margins (10,0,10,0): effective weak-point rect x 256..272,
-                // y 70..100 (full sprite width 36, height 30).
+                // Boss weak point (FUN_2153c on head sprite26 at 246,70 with
+                // margins 10,0,10,0): effective rect x 256..272, y 70..100.
                 let head = Rect { x1: 256.0, y1: 70.0, x2: 272.0, y2: 100.0 };
                 if Self::rects_overlap(&br, &head) {
                     self.boss_hp -= b.damage;
-                    self.sfx(41); // KENMYDET (boss hit/explosion feedback)
                     let evx = ((b.vx * 16.0) as i32 >> 6) as f32;
                     let evy = ((b.vy * 16.0) as i32 >> 6) as f32;
-                    self.spawn_boss_explosion(b.x, b.y, evx, evy);
+                    self.spawn_boss_explosion(b.x.floor(), b.y.floor(), evx, evy);
                     self.boss_bullets.remove(i);
                     continue;
                 }
-                // rest of the monster body blocks but takes no damage
-                let py = b.y.floor() as i32;
-                if py >= 0 && py < 166 {
-                    if (b.x.floor() as i32) + 5 > BOSS_BODY_CURVE[py as usize] as i32 {
-                        let evx = ((b.vx * 16.0) as i32 >> 6) as f32;
-                        let evy = ((b.vy * 16.0) as i32 >> 6) as f32;
-                        self.spawn_boss_explosion(b.x, b.y, evx, evy);
+                // Monster body blocks (no damage): if bullet x+5 exceeds the
+                // left body curve at its y, play SFX 0x20 and explode/remove.
+                if py >= 0 {
+                    // The original curve table has 166 rows; rows >=166 read
+                    // as 0 in the following sprite/pointer data, so shots near
+                    // the bottom explode against the curve just the same.
+                    let curve = if py < 166 {
+                        BOSS_BODY_CURVE[py as usize] as i32
+                    } else {
+                        0
+                    };
+                    if (b.x.floor() as i32) + 5 > curve {
+                        self.sfx(32); // 0x20
+                        // Body hits spawn the explosion with zero velocity.
+                        self.spawn_boss_explosion(b.x.floor(), b.y.floor(), 0.0, 0.0);
                         self.boss_bullets.remove(i);
                         continue;
                     }
                 }
             } else {
-                // Original FUN_2153c on player ship sprite25 (w16,h33,dy-16)
-                // at (4, player_y) with margins (4,4,4,4): effective rect
-                // x 8..16, y player_y-12..player_y+13.
+                // Player ship hitbox at pointer (4,y) with margins 4,4,4,4:
+                // x1=8, x2=16, y1=pointer_y-12, y2=pointer_y+13.
+                let px = 4.0;
+                let py = self.boss_player_y.round();
                 let ship = Rect {
-                    x1: 8.0,
-                    y1: self.boss_player_y - 12.0,
-                    x2: 16.0,
-                    y2: self.boss_player_y + 13.0,
+                    x1: px + 4.0,
+                    y1: py - 12.0,
+                    x2: px + 12.0,
+                    y2: py + 13.0,
                 };
-                if Self::rects_overlap(&br, &ship) {
+                let ship_br = Self::boss_bullet_ship_rect(&b, assets);
+                if Self::rects_overlap(&ship_br, &ship) {
                     if self.player_hp > 0 {
                         self.player_hp -= b.damage;
                     }
-                    self.spawn_boss_explosion(b.x, b.y, 0.0, 0.0);
+                    self.spawn_boss_explosion(b.x.floor(), b.y.floor(), 0.0, 0.0);
                     self.boss_bullets.remove(i);
                     continue;
                 }
@@ -2224,72 +2695,43 @@ impl Game {
             self.boss_bullets[i] = b;
             i += 1;
         }
+    }
 
-        // Win/lose transition detection
-        if self.boss_end_state == 0 {
-            if self.boss_hp <= 0 && self.boss_prev_boss_hp > 0 {
-                self.boss_end_state = 1;
-                self.boss_end_timer = 175; // original 2500 ms at ~70 Hz
-                self.boss_explode_timer = 0;
-                self.sfx(32); // KESPLDYN (boss defeat explosion sound)
-            } else if self.player_hp <= 0 && self.boss_prev_player_hp > 0 {
-                self.boss_end_state = 2;
-                self.boss_end_timer = 266; // original 3800 ms
-                self.boss_explode_timer = 0;
-                self.sfx(34); // KERAKDET
-            }
+    fn boss_hud_feedback(&mut self) {
+        // FUN_29da0: clamp player hp to 0 and freeze pointer when dead.
+        if self.player_hp < 1 {
+            self.player_hp = 0;
+        }
+        // Player energy changed: bar refresh + SFX 0x2d + effect 0x11 +
+        // palette brightness + flash counter 1.
+        if self.player_hp != self.boss_prev_player_hp {
             self.boss_prev_player_hp = self.player_hp;
+            self.boss_flash = 1;
+            self.sfx(45); // 0x2d
+        }
+        // Boss energy changed: clamp negative, set mouth timer 5000, update
+        // bar + SFX 0x29 + effect 0x15 + flash += 12.
+        if self.boss_hp != self.boss_prev_boss_hp {
+            if self.boss_hp < 0 {
+                self.boss_hp = 0;
+                self.boss_mouth_timer = 5000;
+            }
             self.boss_prev_boss_hp = self.boss_hp;
+            self.boss_flash += 12;
+            self.sfx(41); // 0x29
         }
-        if self.boss_hp <= 0 {
-            // Original FUN_2a6ec always draws head sprite 28 when boss hp < 1,
-            // including the dying/explosion sequence.
-            self.boss_head_sprite = 28;
+        // Palette pulse applies while both are alive; original applies
+        // FUN_210f8 with the current counter, then decrements it. Store the
+        // applied value for this frame's draw_boss.
+        if self.boss_hp > 0 && self.player_hp > 0 && self.boss_flash > 0 {
+            self.boss_flash_draw = self.boss_flash;
+            self.boss_flash -= 1;
+        } else {
+            self.boss_flash_draw = 0;
         }
-
-        if self.boss_end_state != 0 {
-            self.boss_explode_timer -= 1;
-            self.boss_end_timer -= 1;
-            if self.boss_explode_timer <= 0 {
-                if self.boss_hp <= 0 {
-                    // two explosions near the monster's mouth
-                    for _ in 0..2 {
-                        let x = 262.0 + (self.rand_range(61) as i32 - 30) as f32;
-                        let y = 86.0 + (self.rand_range(61) as i32 - 30) as f32;
-                        self.spawn_boss_explosion(x, y, 0.0, 0.0);
-                    }
-                    self.boss_explode_timer = 5; // 66 ms
-                } else {
-                    let x = 8.0 + (self.rand_range(33) as i32 - 16) as f32;
-                    let y = self.boss_player_y + 8.0 + (self.rand_range(33) as i32 - 16) as f32;
-                    self.spawn_boss_explosion(x, y, 0.0, 0.0);
-                    self.boss_explode_timer = 35; // 500 ms
-                }
-            }
-            if self.boss_end_timer <= 0 {
-                if self.boss_hp <= 0 && self.player_hp > 0 {
-                    // original bonus: (5000 / 100) * remaining player energy + 5000
-                    let bonus = (5000 / 100) * self.player_hp.max(0) as u32 + 5000;
-                    self.score = (self.score + bonus).min(999_999);
-                    if self.score > self.highscore { self.highscore = self.score; }
-                    self.checkpoint = self.boss_id.min(6);
-                    // Original FUN_00013fec / FUN_00023852 formats the access code
-                    // from lives and DAT_4ae28/10 == boss_id.
-                    self.generated_code = Some(Self::checkpoint_code(self.lives, self.boss_id * 10));
-                    return self.advance_after_clear(assets);
-                } else {
-                    return GameStatus::GameOver;
-                }
-            }
-        }
-        GameStatus::Continue
     }
 
     // ------------------------------------------------------------ level progression
-    fn on_level_cleared(&mut self, assets: &Assets) -> GameStatus {
-        self.advance_after_clear(assets)
-    }
-
     fn advance_after_clear(&mut self, assets: &Assets) -> GameStatus {
         let completed_num = self.level_index + 1; // 1-based normal level just finished
         // If we just finished a boss/horde, next normal level:
@@ -2301,6 +2743,12 @@ impl Game {
             self.phase = Phase::Normal;
             self.load_level(assets, next);
             return GameStatus::Continue;
+        }
+        // FUN_22c54 sets the end-of-game flag as soon as the counter reaches
+        // 60, before either the boss or horde checks; there is no boss 6 in
+        // normal progression (boss 6 is only reachable via checkpoint code 6).
+        if completed_num >= 60 {
+            return self.finish_game();
         }
         // Boss after multiples of 10
         if completed_num % 10 == 0 && !self.boss_disabled {
@@ -2314,9 +2762,6 @@ impl Game {
             return GameStatus::Continue;
         }
         let next = self.level_index + 1;
-        if next >= 60 {
-            return self.finish_game();
-        }
         self.phase = Phase::Normal;
         self.load_level(assets, next);
         GameStatus::Continue
@@ -2359,24 +2804,18 @@ impl Game {
         GameStatus::Victory
     }
 
-    fn lose_life(&mut self, _assets: &Assets) -> bool {
-        self.lives -= 1;
-        if self.lives < 0 {
-            return true;
+    /// Original FUN_2b8cc: start the racket death animation. It does not
+    /// clear balls/shots/pickups and does not decrement lives; those effects
+    /// occur when the animation completes (`FUN_21edc`).
+    fn start_death(&mut self) {
+        if self.death_anim {
+            return;
         }
-        if self.phase == Phase::Boss {
-            return true;
-        }
-        // Start the original racket death/shrink+sparkle sequence; the level
-        // resets and the racket materializes again after it finishes.
-        self.sfx(34); // KERAKDET
-        self.balls.clear();
-        self.shots.clear();
-        self.pickups.clear();
+        self.sfx(34); // KERAKDET (0x22)
         self.death_anim = true;
+        self.death_complete = false;
         self.death_step = (13 - self.racket_size.clamp(0, 12)).max(1) as u16;
         self.death_timer = 4;
-        false
     }
 
     fn complete_death_respawn(&mut self, assets: &Assets) {
@@ -2417,15 +2856,31 @@ impl Game {
     }
 
     // ------------------------------------------------------------ drawing
+    fn bulb_dim_factor(&self) -> u16 {
+        // Original FUN_2da4c calls FUN_210f8(pal, 0xffffff40, 7): the signed
+        // -192 becomes 63 after adding 255, i.e. brightness factor 63/256
+        // while the timer is >= 0x80. During the final 0x80 frames FUN_2ae30
+        // calls palette fade with -(timer), giving factor (255 - timer)/256;
+        // expiry (timer < 1) restores the full palette.
+        if self.bulb_timer <= 0 {
+            256
+        } else if self.bulb_timer < 0x80 {
+            (255 - self.bulb_timer).clamp(1, 255) as u16
+        } else {
+            63
+        }
+    }
+
     pub fn draw(&self, canvas: &mut Canvas, assets: &Assets) {
-        canvas.dim = self.bulb_timer > 0;
+        canvas.dim = self.bulb_dim_factor();
         if self.intro_stage > 0 {
             self.draw_intro(canvas, assets);
-            canvas.dim = false;
+            canvas.dim = 256;
             return;
         }
         if self.phase == Phase::Boss {
             self.draw_boss(canvas, assets);
+            canvas.dim = 256;
             return;
         }
         self.draw_playfield_bg(canvas, assets);
@@ -2436,13 +2891,17 @@ impl Game {
         }
         self.draw_balls(canvas, assets);
         self.draw_shots(canvas, assets);
-        if self.phase == Phase::Normal {
+        // Pickups (including the horde's falling knives at (160,32) and the
+        // per-enemy horde drops) are drawn in both normal and horde play.
+        // Original FUN_2d470 appends them to the sprite queue every frame,
+        // independently of DAT_4ae2c.
+        if self.phase == Phase::Normal || self.phase == Phase::Horde {
             self.draw_pickups(canvas, assets);
         }
         self.draw_effects(canvas, assets);
         self.draw_enemies(canvas, assets);
         if self.paused {
-            canvas.dim = false;
+            canvas.dim = 256;
             // draw PAUSE big word sprite 59 from KE_FONT.BOB centered
             if let Some(sp) = assets.font.get(59) {
                 let x = (W as i32 - sp.w as i32) / 2;
@@ -2450,7 +2909,7 @@ impl Game {
                 canvas.draw_sprite_raw(&assets.font, 59, x, y, &assets.pal_play);
             }
         }
-        canvas.dim = false;
+        canvas.dim = 256;
     }
 
     fn intro_pos(a: i16, b: i16, dur: u16, frame: u16) -> i32 {
@@ -2566,9 +3025,9 @@ impl Game {
     }
 
     fn draw_hud_digits(&self, canvas: &mut Canvas, assets: &Assets, score: u32, lives: i32, highscore: u32) {
-        let digits_score = format!("{:06}", score.min(999_999));
+        let digits_score = format!("{:06}", score % 1_000_000);
         let digits_lives = format!("{:02}", lives.max(0).min(99));
-        let digits_hs = format!("{:06}", highscore.min(999_999));
+        let digits_hs = format!("{:06}", highscore % 1_000_000);
         let pos_score = [56, 64, 72, 80, 88, 96];
         let pos_lives = [37, 45];
         let pos_hs = [84, 92, 100, 108, 116, 124];
@@ -2601,7 +3060,7 @@ impl Game {
             let d_hs = (hs as f32 * p) as u32;
             self.draw_hud_digits(canvas, assets, d_score, d_lives, d_hs);
         } else {
-            let hs = self.highscore.max(self.score).min(999_999);
+            let hs = self.highscore.max(self.score);
             self.draw_hud_digits(canvas, assets, self.score, self.lives, hs);
         }
     }
@@ -2635,6 +3094,7 @@ impl Game {
 
     fn draw_effects(&self, canvas: &mut Canvas, assets: &Assets) {
         for eff in &self.effects {
+            if !eff.started { continue; }
             let script = Self::effect_script(eff.kind);
             if eff.frame >= script.len() { continue; }
             let (sidx, _) = script[eff.frame];
@@ -2754,6 +3214,9 @@ impl Game {
         canvas.draw_sprite(&assets.monst, self.boss_head_sprite, 246, 70, &assets.pal_monst);
         // projectiles
         for b in &self.boss_bullets {
+            // Original FUN_2a2c8 queues survives before FUN_2a018 spawns new
+            // player shots, so a player shot is first drawn on its next frame.
+            if !Self::boss_bullet_drawn(b) { continue; }
             let sidx = if b.owner == 0 {
                 if b.frame % 2 == 0 { 23 } else { 24 }
             } else {
@@ -2761,11 +3224,13 @@ impl Game {
             };
             canvas.draw_sprite(&assets.monst, sidx, b.x.floor() as i32, b.y.floor() as i32, &assets.pal_monst);
         }
-        // player ship sprite25 at (mouse_x + recoil, mouse_y); mouse_x is locked to 4
+        // player ship sprite25 at (pointer_x + recoil, pointer_y)
         let px = 4 + self.boss_recoil as i32;
-        canvas.draw_sprite(&assets.monst, 25, px, self.boss_player_y.round() as i32, &assets.pal_monst);
+        let py = self.boss_player_y.round() as i32;
+        canvas.draw_sprite(&assets.monst, 25, px, py, &assets.pal_monst);
         // explosion particles (script 0x48b38, sprites 1..21)
         for eff in &self.effects {
+            if !eff.started { continue; }
             if eff.kind == EffectKind::BossExplosion {
                 let script = Self::effect_script(eff.kind);
                 if eff.frame < script.len() {
@@ -2783,6 +3248,22 @@ impl Game {
         let b = self.boss_hp.max(0).min(bmax);
         let b_left = 180 + (b * 111) / bmax;
         if b_left <= 291 { canvas.fill_rect(b_left, 179, 292 - b_left, 7, 0x000000); }
+        // Palette fade-in after boss defeat (1dfd0 step 2) and palette pulse
+        // on player/boss hp changes (210f8, only while both are alive).
+        let fade = (1.0 - self.boss_fade).clamp(0.0, 1.0);
+        let flash = if self.boss_hp > 0 && self.player_hp > 0 && self.boss_flash_draw > 0 {
+            (1.0 - self.boss_flash_draw as f32 / 256.0).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        canvas.scale_pixels(fade * flash);
+    }
+
+    fn boss_bullet_drawn(b: &BossBullet) -> bool {
+        // Timer starts at 5 in spawn_boss_bullet; owner-0 bullets are spawned
+        // by update_boss_player after update_boss_bullets, so timer == 5 means
+        // it was created this frame and was not in the original draw queue.
+        !(b.owner == 0 && b.timer == 5)
     }
 
 }
@@ -2793,6 +3274,16 @@ impl Game {
     }
     pub fn debug_start_boss(&mut self, assets: &Assets, id: usize) {
         self.start_boss(assets, id);
+    }
+
+    #[cfg(test)]
+    pub fn test_boss_id_if_boss(&self) -> Option<usize> {
+        if self.phase == Phase::Boss { Some(self.boss_id) } else { None }
+    }
+
+    #[cfg(test)]
+    pub fn test_level_index(&self) -> usize {
+        self.level_index
     }
 }
 
@@ -2939,7 +3430,13 @@ mod tests {
         g.apply_spell(&assets, 20, 1); assert!(matches!(g.weapon.as_ref(), Some(w) if w.kind == 2 && w.max_shots == 5));
         g.enemies.clear();
         g.spawn_enemy(&assets, 0, 160.0, 40.0);
-        g.apply_spell(&assets, 27, 1); assert!(g.enemies.is_empty());
+        g.spawn_interval = 999; g.spawn_timer = 999;
+        g.apply_spell(&assets, 27, 1);
+        assert_eq!(g.enemies.len(), 1);
+        assert!(g.enemies[0].hit && g.enemies[0].hp == 0,
+            "Dynamite marks enemies hit/hp=0 for FUN_2e350 to detonate later");
+        g.update_enemies(&assets);
+        assert!(g.enemies.is_empty(), "FUN_2e350 detonates Dynamite-hit enemies");
         // interrogation should not panic
         g.apply_spell(&assets, 21, 1);
         // death brick shrinks racket by one via the target-size animation
@@ -3004,18 +3501,35 @@ mod tests {
         assert_eq!(g.lives, 8);
         assert_eq!(g.next_extra_life, 9999);
 
-        // Losing all balls waits until pickups are gone before costing a life.
+        // Losing all balls waits until pickups are gone before starting the
+        // racket death animation; the life is only deducted when that
+        // animation completes (FUN_21edc line 41/59).
         let mut g = Game::new(&assets, 0, 0);
+        g.lives = 0;
+        g.racket_spawn_anim = false;
         g.balls.clear();
         g.spawn_pickup(&assets, 5, 1, 160.0, 30.0);
         let before_lives = g.lives;
         let inp = GameInput::default();
         let _ = g.update(&assets, &inp);
         assert_eq!(g.lives, before_lives, "pickup still in play: no life lost");
+        assert!(!g.death_anim);
         g.pickups.clear();
         let _ = g.update(&assets, &inp);
-        assert_eq!(g.lives, before_lives - 1, "no balls/pickups: life lost");
+        assert_eq!(g.lives, before_lives, "life is deferred until death animation completes");
         assert!(g.death_anim);
+        let mut game_over = false;
+        for _ in 0..64 {
+            let st = g.update(&assets, &inp);
+            if g.lives != before_lives {
+                assert_eq!(g.lives, before_lives - 1);
+                assert_eq!(st, GameStatus::GameOver);
+                game_over = true;
+                break;
+            }
+        }
+        assert!(game_over, "death animation must complete and deduct a life");
+        assert!(!g.death_anim);
     }
 
     #[test]
@@ -3052,7 +3566,7 @@ mod tests {
         g.power_active = true;
         g.balls.push(Ball {
             x: bx + 8.0, y: 82.0, vx: 0.0, vy: -1.25,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
         let inp = GameInput::default();
         for _ in 0..30 { g.update_balls(&assets, &inp); }
@@ -3078,7 +3592,7 @@ mod tests {
         let mk_ball = || Ball {
             x: bx + 8.0, y: by + 8.0 + 2.0,
             vx: 0.0, vy: -1.0 / 16.0,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         };
         let inp = GameInput::default();
         g.balls.push(mk_ball());
@@ -3108,7 +3622,7 @@ mod tests {
         assert!(p.y1 >= 189.0, "paddle collision top should be ~190");
         g.balls.push(Ball {
             x: 140.0, y: p.y1 + 1.0, vx: 0.0, vy: 0.5,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
         // Make sure the ball box actually overlaps the paddle.
         let (_, top, _, bottom) = g.ball_box(&assets, &g.balls[0]);
@@ -3131,7 +3645,7 @@ mod tests {
         let p = g.paddle_rect(&assets);
         g.balls.push(Ball {
             x: 144.0, y: p.y1 - 6.0, vx: 0.0, vy: 0.5,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
         let before_vy = g.balls[0].vy;
         g.update_balls(&assets, &inp);
@@ -3154,7 +3668,7 @@ mod tests {
         let mk_up = || Ball {
             x: bx + 8.0, y: by + 8.0 + 2.0,
             vx: 0.0, vy: -1.0 / 16.0,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         };
 
         // Power Ball destroys an indestructible brick (0x9d) on first hit.
@@ -3200,12 +3714,16 @@ mod tests {
         let cy = (er.y1 + er.y2) * 0.5;
         g.balls.push(Ball {
             x: cx, y: cy, vx: 0.3, vy: 0.2,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
+        g.spawn_interval = 999; g.spawn_timer = 999;
         g.update_balls(&assets, &inp);
-        assert!(g.enemies.is_empty(), "lead ball kills enemy on contact");
+        assert!(g.enemies[0].hit && g.enemies[0].hp == 0,
+            "ball marks enemy hit/hp=0; FUN_2e350 detonates it later");
         assert!((g.balls[0].vx - 0.3).abs() < 1e-6 && (g.balls[0].vy - 0.2).abs() < 1e-6,
             "lead ball must pass through enemy without bouncing");
+        g.update_enemies(&assets);
+        assert!(g.enemies.is_empty(), "lead ball kills enemy in FUN_2e350");
 
         // Compare: non-Power ball reflects off a second enemy.
         g.power_active = false;
@@ -3216,11 +3734,14 @@ mod tests {
         let cy = (er.y1 + er.y2) * 0.5;
         g.balls.push(Ball {
             x: cx, y: cy, vx: 0.3, vy: 0.2,
-            size: 0, glued: false, glue_dx: 0.0, transpa: false,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
         });
+        g.spawn_interval = 999; g.spawn_timer = 999;
         g.update_balls(&assets, &inp);
-        assert!(g.enemies.is_empty());
+        assert!(g.enemies[0].hit && g.enemies[0].hp == 0);
         assert!(g.balls[0].vx < 0.0 || g.balls[0].vy < 0.0, "normal ball reflects off enemy");
+        g.update_enemies(&assets);
+        assert!(g.enemies.is_empty());
     }
 
     #[test]
@@ -3315,5 +3836,1099 @@ mod tests {
             g.draw(&mut c, &assets);
         }
         assert!(g.score > 0);
+    }
+
+    fn isolated_level(assets: &Assets) -> Game {
+        let mut g = Game::new(assets, 4, 0);
+        g.racket_spawn_anim = false;
+        g.balls.clear();
+        g.enemies.clear();
+        g.shots.clear();
+        g.pickups.clear();
+        g.effects.clear();
+        g.cells.iter_mut().for_each(|c| { c.btype = 0; c.flags = 0; });
+        g.breakable = 0;
+        g.racket_cx = 160.0;
+        g.racket_cy = 0xbc as f32;
+        g.racket_prev_x = g.racket_cx;
+        g.racket_prev2_x = g.racket_cx;
+        g
+    }
+
+    #[test]
+    fn original_probe_bounce_on_vertical_brick_face() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        // One indestructible brick at col 6, row 4: x=112..127, y=56..63.
+        // Test spell sprite is 7x7 with dx=-2,dy=-4, so its box is
+        // [floor(x)-2, floor(y)-4] .. +5,+5.
+        let idx = 4 * 18 + 6;
+        g.cells[idx].btype = 0x9d;
+        // Pre-move ball at (108,61): box x=106..111 (outside brick column),
+        // y=57..62 (inside row 4). After +1 px x it touches the brick face at
+        // x=112 with box y still fully inside row 4.
+        g.balls.push(Ball {
+            x: 108.0, y: 61.0, vx: 1.0, vy: 0.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
+        });
+        let inp = GameInput::default();
+        g.update_balls(&assets, &inp);
+        assert_eq!(g.cells[idx].btype, 0x9d, "indestructible brick stays");
+        assert_eq!(g.balls[0].vx, -1.0, "vertical brick face flips vx only");
+        assert_eq!(g.balls[0].vy, 0.0, "vertical brick face must not flip vy");
+        assert_eq!(g.balls[0].x, 109.0, "original FUN_2baf0 never snaps position");
+        // Next frame the ball moves back to x=108 so its box ends at 111 and
+        // the trailing probe points are outside the brick: no double bounce.
+        g.update_balls(&assets, &inp);
+        assert_eq!(g.balls[0].vx, -1.0, "ball leaves the face without re-bouncing");
+        assert_eq!(g.balls[0].vy, 0.0);
+        assert_eq!(g.balls[0].x, 108.0);
+    }
+
+    #[test]
+    fn probe_corner_hit_on_vertical_wall_combines_normals() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        // Vertical wall column 6 rows 3..=6.
+        for row in 3..=6usize { g.cells[row * 18 + 6].btype = 0x9d; }
+        // Ball moving up-right; after movement its box is x=107..112,
+        // y=64..69. Top-right probe (112,64) lies on row 5's top boundary
+        // (FUN_2c6a0: dx=0 >= dy=0 -> flip vy), while bottom-right probe
+        // (112,69) is closer to the vertical face (dx=0 < dy=5 -> flip vx),
+        // so both axes flip exactly as the original probe aggregation does.
+        g.balls.push(Ball {
+            x: 108.0, y: 69.0, vx: 1.0, vy: -1.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
+        });
+        let inp = GameInput::default();
+        g.update_balls(&assets, &inp);
+        assert_eq!(g.balls[0].vx, -1.0);
+        assert!(g.balls[0].vy != -1.0, "a corner probe against the wall must also flip vy");
+    }
+
+    #[test]
+    fn horde_knife_pickups_spawn_and_render_in_horde_phase() {
+        let mut assets = Assets::test_assets();
+        // Make pickup sprite 68 (Knife, group 1) a visible green 4x4 block.
+        let mut pal = [0u32; 256];
+        pal[1] = 0x00ff00;
+        assets.pal_play = crate::assets::Palette::from_colors(pal);
+        let sp = &mut assets.spell.sprites[67];
+        sp.w = 4; sp.h = 4; sp.dx = 0; sp.dy = 0; sp.pix.fill(1);
+
+        let mut g = isolated_level(&assets);
+        g.debug_start_horde(&assets, 1);
+        g.enemies.clear();
+        g.pickups.clear();
+        g.effects.clear();
+        g.racket_spawn_anim = false;
+
+        // Enemy timer expiry in horde (FUN_2e350) moves first, then drops a
+        // knife at the enemy's current (post-movement) coordinates.
+        g.spawn_interval = 999; g.spawn_timer = 999;
+        g.spawn_enemy(&assets, 0, 100.0, 40.0);
+        g.enemies[0].move_timer = 1;
+        g.enemies[0].x = 100.0;
+        g.enemies[0].y = 40.0;
+        g.enemies[0].vx = 2.0;
+        g.enemies[0].vy = 3.0;
+        g.frame = 0; // no frame-bit velocity flip on this check
+        g.update_enemies(&assets);
+        assert_eq!(g.pickups.len(), 1);
+        assert_eq!(g.pickups[0].spell, 1);
+        assert_eq!((g.pickups[0].x, g.pickups[0].y), (102.0, 43.0));
+
+        // Horde pickup handler uses 2 px/frame, and draw() must render the
+        // falling knife even though the phase is Horde, not Normal.
+        g.pickups.clear();
+        g.spawn_pickup(&assets, 1, 1, 160.0, 32.0);
+        assert_eq!(g.pickups.len(), 1);
+        let mut c = Canvas::new(320, 200);
+        g.draw(&mut c, &assets);
+        assert_eq!(c.pix[32 * 320 + 160], 0x00ff00, "falling knife pickup must be visible in horde");
+
+        // Regression guard: the same pickup in a non-horde phase still draws.
+        g.phase = Phase::Normal;
+        let mut c2 = Canvas::new(320, 200);
+        g.draw(&mut c2, &assets);
+        assert_eq!(c2.pix[32 * 320 + 160], 0x00ff00);
+    }
+
+    #[test]
+    fn weapon_cooldown_and_shot_collision_follow_fun_2cb00() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        g.apply_spell(&assets, 23, 1); // Rapid Shoot: kind 0, cooldown 4/4, max 1, speed 5
+        assert_eq!(g.weapon.as_ref().unwrap().cooldown, 4);
+        let mut inp = GameInput::default();
+        inp.right_pressed = true;
+        // Original FUN_2cb00 decrements while cooldown != 0 and only fires
+        // on a later frame when cooldown == 0.
+        for expected in [3, 2, 1, 0] {
+            g.update_weapon(&assets, &inp);
+            assert!(g.shots.is_empty(), "must not fire while decrementing");
+            assert_eq!(g.weapon.as_ref().unwrap().cooldown, expected);
+        }
+        g.update_weapon(&assets, &inp);
+        assert_eq!(g.shots.len(), 1, "fires on the frame after reaching zero");
+        assert_eq!(g.shots[0].kind, 0);
+        assert_eq!(g.shots[0].y, 0xbc as f32, "FUN_2d38c uses racket queue x/y");
+        assert_eq!(g.shots[0].vy, -5.0);
+        assert_eq!(g.weapon.as_ref().unwrap().cooldown, 4);
+        // With max_shots=1, cooldown reaches 0 and stays 0 while the bullet
+        // is still alive; no second bullet can spawn.
+        for _ in 0..10 { g.update_weapon(&assets, &inp); }
+        assert_eq!(g.shots.len(), 1);
+        assert_eq!(g.weapon.as_ref().unwrap().cooldown, 0);
+
+        // Shot brick collision uses the shot's centre row and x-span columns,
+        // not its full sprite rectangle: touching a row-4 brick from below
+        // with centre still in row 3 must not consume the shot.
+        g.shots.clear();
+        let idx = 4 * 18 + 6;
+        g.cells[idx].btype = 0x9d;
+        g.shots.push(Shot { x: 120.0, y: 57.0, vx: 0.0, vy: 0.0, kind: 0 });
+        let r = g.shot_rect(&assets, &g.shots[0]);
+        let cy = ((r.y1 + r.y2) * 0.5) as i32;
+        assert!(r.y2 > 56.0 && cy < 56, "box touches row 4 while centre stays in row 3");
+        g.update_shots(&assets);
+        assert_eq!(g.cells[idx].btype, 0x9d);
+        assert_eq!(g.shots.len(), 1, "centre-row miss leaves the shot alive");
+        // Centre now row 4: the shot hits and is consumed.
+        g.shots[0].y = 60.0;
+        g.update_shots(&assets);
+        assert_eq!(g.shots.len(), 0, "non-heavy shot is consumed on a brick");
+    }
+
+    #[test]
+    fn boss_head_aim_uses_pointer_y_and_locked_x() {
+        let assets = Assets::test_assets();
+        let mut g = Game::new(&assets, 0, 5000);
+        g.debug_start_boss(&assets, 1);
+        g.boss_bullets.clear();
+        // Boss screen pointer bounds lock x to 4..4; even a stray x value
+        // must not change the aimed x velocity.
+        g.boss_player_x = 100.0;
+        g.boss_player_y = 50.0;
+        g.boss_mouth_timer = 0;
+        g.boss_spacing_timer = 1;
+        g.boss_burst_shots_left = g.boss_burst_count; // not the last burst shot
+        g.update_boss_head();
+        assert_eq!(g.boss_head_sprite, 28, "open-mouth frame");
+        assert_eq!(g.boss_bullets.len(), 1);
+        let b = &g.boss_bullets[0];
+        assert_eq!(b.owner, 1);
+        assert_eq!(b.damage, g.boss_shot_damage);
+        assert_eq!((b.x, b.y), (246.0, 86.0));
+        // ((4-246)*16)/40 = -3872/40 = -96 (truncation toward zero);
+        // stored velocity units are 1/16 px/frame (-6 px/frame).
+        assert_eq!(b.vx, -96.0 / 16.0);
+        let base_units = ((50 - 86) * 16) / 40;
+        let lo = ((50 - 86 - 30) * 16) / 40;
+        let hi = ((50 - 86 + 30) * 16) / 40;
+        let vy_units = (b.vy * 16.0).round() as i32;
+        assert!(vy_units >= lo && vy_units <= hi,
+            "vy units {vy_units} outside jitter range {lo}..{hi} (base {base_units})");
+    }
+
+    #[test]
+    fn boss_player_position_fire_order_and_hitbox() {
+        let assets = Assets::test_assets();
+        let mut g = Game::new(&assets, 0, 5000);
+        g.debug_start_boss(&assets, 1);
+        g.boss_mouth_timer = 200; // keep head closed/no boss shots
+        g.boss_spacing_timer = 7;
+        g.boss_bullets.clear();
+        g.boss_fire_cool = false;
+        g.boss_recoil = 0;
+        let mut inp = GameInput::default();
+        inp.mouse_valid = true;
+        inp.mouse_x = 123.0;
+        inp.mouse_y = 77.0;
+        inp.left_pressed = true;
+        let st = g.update(&assets, &inp);
+        assert_eq!(st, GameStatus::Continue);
+        assert_eq!(g.boss_player_x, 4.0, "boss pointer x is bounded to 4..4");
+        assert_eq!(g.boss_player_y, 77.0);
+        assert_eq!(g.boss_recoil, -7);
+        assert_eq!(g.boss_bullets.len(), 1);
+        let b = &g.boss_bullets[0];
+        assert_eq!((b.owner, b.damage), (0, 4));
+        assert_eq!((b.x, b.y), (4.0, 77.0), "heavy shot spawns at pointer (4, y), no recoil");
+        assert_eq!((b.vx, b.vy), (4.0, 0.0));
+        assert_eq!(g.boss_fire_cool, true);
+        assert_eq!(b.timer, 5);
+        assert!(!Game::boss_bullet_drawn(b),
+            "new player shot waits one frame before entering original draw queue");
+
+        // Next frame: old player bullet moves (player fires after the
+        // projectile update), cooldown clears without firing because the
+        // previous frame's shot left DAT_48d5e set.
+        inp.left_pressed = false;
+        inp.right_pressed = false;
+        g.boss_mouth_timer = 200;
+        let _ = g.update(&assets, &inp);
+        assert_eq!(g.boss_bullets.len(), 1);
+        assert_eq!(g.boss_bullets[0].x, 8.0, "player shot moves only on later frames");
+        assert_eq!(g.boss_bullets[0].timer, 4);
+        assert!(Game::boss_bullet_drawn(&g.boss_bullets[0]));
+        assert!(!g.boss_fire_cool);
+
+        // Light double shot: damage 1, vx 6, vy +1.5 / -1.5, recoil -4.
+        g.boss_bullets.clear();
+        g.boss_recoil = 0;
+        g.boss_fire_cool = false;
+        g.boss_player_x = 200.0;
+        g.boss_player_y = 100.0;
+        inp.mouse_valid = false;
+        inp.right_pressed = true;
+        g.update_boss_player(&inp);
+        assert_eq!(g.boss_bullets.len(), 2);
+        assert_eq!(g.boss_recoil, -4);
+        for (idx, vy) in [(0usize, 1.5f32), (1, -1.5)] {
+            let bb = &g.boss_bullets[idx];
+            assert_eq!((bb.owner, bb.damage), (0, 1));
+            assert_eq!((bb.x, bb.y), (4.0, 100.0));
+            assert_eq!(bb.vx, 6.0);
+            assert_eq!(bb.vy, vy);
+        }
+
+        // Boss ship collision in FUN_2a2c8 shifts bullet x by +8 before
+        // FUN_2153c. With the test monster sprites (w=16, dx=-8), the ship
+        // test box is x = bullet_x+8-8 .. +16, against ship x 8..16.
+        let mk = |x: f32| BossBullet {
+            x, y: 80.0, vx: 0.0, vy: 0.0, owner: 1, damage: 10, frame: 0, timer: 4,
+        };
+        g.boss_bullets.clear();
+        g.boss_player_x = 200.0; // ignored: pointer x is locked to 4
+        g.boss_player_y = 80.0;
+        g.player_hp = 100;
+        g.boss_bullets.push(mk(10.0));
+        g.update_boss_bullets(&assets);
+        assert_eq!(g.player_hp, 90, "bullet x=10 overlaps ship after +8 shift");
+        assert!(g.boss_bullets.is_empty());
+        assert!(!g.effects.is_empty());
+        // x=-4: shifted rect -4..12 hits ship; unshifted rect -12..4 misses.
+        g.player_hp = 100;
+        g.boss_bullets.push(mk(-4.0));
+        g.update_boss_bullets(&assets);
+        assert_eq!(g.player_hp, 90, "shifted rect -4..12 overlaps ship 8..16");
+        assert!(g.boss_bullets.is_empty());
+        // x=20: shifted rect 20..36 misses ship; unshifted rect 12..28 would hit.
+        g.player_hp = 100;
+        g.boss_bullets.push(mk(20.0));
+        g.update_boss_bullets(&assets);
+        assert_eq!(g.player_hp, 100, "bullet x=20 misses after original +8 shift");
+        assert_eq!(g.boss_bullets.len(), 1);
+    }
+
+    #[test]
+    fn boss_timers_explosions_and_feedback() {
+        let assets = Assets::test_assets();
+        let mut g = Game::new(&assets, 0, 5000);
+        g.level_index = 9; // boss 1 follows completed level index 9
+        g.debug_start_boss(&assets, 1);
+        g.boss_bullets.clear();
+        g.boss_hp = 0;
+        g.boss_prev_boss_hp = g.boss_max_hp;
+        g.boss_prev_player_hp = 100;
+        g.player_hp = 100;
+        let inp = GameInput::default();
+        let _ = g.update(&assets, &inp);
+        assert_eq!(g.boss_end_state, 1);
+        assert_eq!(g.boss_head_sprite, 28);
+        // 2500 ms end timer minus one default frame (~14.2857 ms).
+        assert!((g.boss_end_timer - (2500.0 - 1000.0 / 70.0)).abs() < 0.01);
+        assert_eq!(g.boss_explode_timer, 66.0);
+        assert_eq!(g.effects.len(), 2, "two boss mouth explosions spawned");
+        for eff in &g.effects {
+            assert_eq!(eff.kind, EffectKind::BossExplosion);
+            assert!(eff.x >= 232.0 && eff.x <= 292.0);
+            assert!(eff.y >= 56.0 && eff.y <= 116.0);
+        }
+        let sfx = g.drain_sfx();
+        assert!(sfx.iter().any(|&id| id == 0x20));
+        assert!(sfx.iter().any(|&id| id == 0x29));
+        // Original FUN_29da0 only applies/decrements the palette pulse while
+        // BOTH hp values are > 0; with boss hp == 0 the counter stays at 12
+        // and no fade is applied on the death frame.
+        assert_eq!(g.boss_flash, 12);
+        assert_eq!(g.boss_flash_draw, 0);
+        assert!(g.boss_fade > 0.0, "palette fade-in starts from black");
+
+        // 66 ms later two more mouth explosions appear and the timer resets.
+        let _ = g.update_with_dt(&assets, &inp, 66.0);
+        assert_eq!(g.effects.len(), 4);
+        assert_eq!(g.boss_explode_timer, 66.0);
+        assert!(g.boss_end_timer < 2500.0);
+
+        // Wait out the 2500 ms end timer; boss is dead so it wins and awards
+        // (5000/100)*player_hp + 5000 = 10000 points and checkpoint code.
+        let score_before = g.score;
+        let mut won = false;
+        for _ in 0..4 {
+            let st = g.update_with_dt(&assets, &inp, 1000.0);
+            if g.phase as i32 == Phase::Normal as i32 {
+                assert_eq!(st, GameStatus::Continue);
+                won = true;
+                break;
+            }
+        }
+        assert!(won, "boss death timer must finish and advance the level");
+        assert_eq!(g.score.wrapping_sub(score_before), 10000);
+        assert_eq!(g.checkpoint, 1);
+        assert_eq!(g.generated_code.as_deref(), Some("ABD8"));
+
+        // Player death transition: 3800 ms timer, one ship explosion at
+        // pointer_x+4, pointer_y+8 +/-16, 500 ms cadence, sfx 0x22 + 0x2d.
+        let mut g2 = Game::new(&assets, 0, 5000);
+        g2.debug_start_boss(&assets, 1);
+        g2.boss_bullets.clear();
+        g2.boss_player_x = 100.0; // ignored: pointer x is locked to 4
+        g2.boss_player_y = 60.0;
+        g2.player_hp = 0;
+        g2.boss_prev_player_hp = 100;
+        g2.boss_prev_boss_hp = g2.boss_max_hp;
+        let inp2 = GameInput::default();
+        let _ = g2.update(&assets, &inp2);
+        assert_eq!(g2.boss_end_state, 2);
+        assert_eq!(g2.player_hp, 0);
+        assert_eq!(g2.boss_explode_timer, 500.0);
+        assert!((g2.boss_end_timer - (3800.0 - 1000.0 / 70.0)).abs() < 0.01);
+        assert_eq!(g2.effects.len(), 1);
+        let eff = &g2.effects[0];
+        assert_eq!(eff.kind, EffectKind::BossExplosion);
+        assert!(eff.x >= 4.0 + 4.0 - 16.0 && eff.x <= 4.0 + 4.0 + 16.0);
+        assert!(eff.y >= 60.0 + 8.0 - 16.0 && eff.y <= 60.0 + 8.0 + 16.0);
+        let sfx = g2.drain_sfx();
+        assert!(sfx.iter().any(|&id| id == 0x22));
+        assert!(sfx.iter().any(|&id| id == 0x2d));
+        let mut lost = false;
+        for _ in 0..5 {
+            let st = g2.update_with_dt(&assets, &inp2, 1000.0);
+            if st == GameStatus::GameOver {
+                lost = true;
+                break;
+            }
+        }
+        assert!(lost, "player death timer expires with boss alive -> game over");
+    }
+
+    #[test]
+    fn death_animation_keeps_entities_updating_and_defers_life_loss() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        g.spawn_interval = 99999;
+        g.spawn_timer = 99999;
+        g.breakable = 1; // keep clear check false even though cells are empty
+        g.lives = 2;
+        g.balls.push(Ball {
+            x: 100.0, y: 50.0, vx: 1.0, vy: 0.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
+        });
+        g.shots.push(Shot { x: 120.0, y: 100.0, vx: 0.0, vy: -5.0, kind: 0 });
+        g.spawn_pickup(&assets, 5, 1, 100.0, 60.0);
+        g.start_death();
+        assert!(g.death_anim);
+        assert_eq!(g.lives, 2, "start_death does not decrement lives");
+        assert_eq!(g.balls.len(), 1, "start_death does not clear balls");
+        assert_eq!(g.shots.len(), 1, "start_death does not clear shots");
+        assert_eq!(g.pickups.len(), 1, "start_death does not clear pickups");
+        let bx = g.balls[0].x;
+        let sy = g.shots[0].y;
+        let py = g.pickups[0].y;
+        let inp = GameInput::default();
+        let _ = g.update(&assets, &inp);
+        assert!(g.balls[0].x > bx, "balls keep moving during the death animation");
+        assert!(g.shots[0].y < sy, "shots keep updating during the death animation");
+        assert!(g.pickups[0].y > py, "pickups keep falling during the death animation");
+        assert_eq!(g.lives, 2);
+        assert!(g.death_anim);
+        assert_eq!(g.balls.len(), 1);
+        assert_eq!(g.shots.len(), 1);
+        assert_eq!(g.pickups.len(), 1);
+
+        // Death animation completes after 8 * 4-frame steps (size 3).
+        let mut deducted = false;
+        for _ in 0..64 {
+            let st = g.update(&assets, &inp);
+            if g.lives < 2 {
+                assert_eq!(g.lives, 1);
+                assert_eq!(st, GameStatus::Continue);
+                assert!(!g.death_anim);
+                assert!(g.racket_spawn_anim, "respawn materializes the racket");
+                deducted = true;
+                break;
+            }
+            assert_eq!(g.lives, 2);
+        }
+        assert!(deducted, "life must be deducted only when the animation ends");
+    }
+
+    #[test]
+    fn idle_auto_death_uses_frame_dt() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        g.spawn_interval = 99999;
+        g.spawn_timer = 99999;
+        g.breakable = 1;
+        g.lives = 3;
+        g.balls.push(Ball {
+            x: 100.0, y: 50.0, vx: 0.0, vy: 0.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
+        });
+        g.idle_timer_ms = 0.0;
+        g.racket_cx = 160.0;
+        g.racket_prev_x = 160.0;
+        g.racket_prev2_x = 160.0;
+        let inp = GameInput::default();
+        let _ = g.update_with_dt(&assets, &inp, 100.0);
+        assert!((g.idle_timer_ms - 100.0).abs() < 0.01, "dt accumulates when x unchanged");
+        assert_eq!(g.lives, 3);
+
+        // Movement since the previous frame resets the timer.
+        g.racket_prev_x = g.racket_cx - 10.0;
+        let _ = g.update_with_dt(&assets, &inp, 100.0);
+        assert_eq!(g.idle_timer_ms, 0.0);
+
+        // Above 900000 ms sets lives=0 and starts death (FUN_2b8cc).
+        g.idle_timer_ms = 900_000.0;
+        g.racket_prev_x = g.racket_cx;
+        let _ = g.update_with_dt(&assets, &inp, 100.0);
+        assert_eq!(g.lives, 0);
+        assert!(g.death_anim);
+        assert_eq!(g.balls.len(), 1, "start_death leaves balls intact");
+    }
+
+    #[test]
+    fn enemy_shot_knockback_and_deferred_removal() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        g.spawn_interval = 99999;
+        g.spawn_timer = 99999;
+        g.spawn_enemy(&assets, 0, 160.0, 60.0);
+        g.enemies[0].hp = 1;
+        g.enemies[0].hit = false;
+        g.enemies[0].move_timer = 500;
+        g.enemies[0].vx = 0.0;
+        g.enemies[0].vy = 1.0;
+        g.enemies[0].x = 160.0;
+        g.enemies[0].y = 60.0;
+        g.frame = 0;
+        let er = g.enemy_hit_rect(&assets, 0);
+        let cx = (er.x1 + er.x2) * 0.5;
+        let cy = (er.y1 + er.y2) * 0.5;
+        let probe = Shot { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, kind: 0 };
+        let sr0 = g.shot_rect(&assets, &probe);
+        let smx = (sr0.x1 + sr0.x2) * 0.5;
+        let smy = (sr0.y1 + sr0.y2) * 0.5;
+        // Shot moves y by vy=-5 before collision, so start 5 px lower.
+        g.shots.push(Shot { x: cx - smx, y: cy + 5.0 - smy, vx: 0.0, vy: -5.0, kind: 0 });
+        let score_before = g.score;
+        let effects_before = g.effects.len();
+        g.update_shots(&assets);
+        assert_eq!(g.enemies.len(), 1, "shot does not remove enemy immediately");
+        assert!(g.enemies[0].hit);
+        assert_eq!(g.enemies[0].hp, 0);
+        assert_eq!(g.enemies[0].vy, 1.0 + ((-5i32) >> 1) as f32,
+            "enemy vy gets shot.vy >> 1 (arithmetic shift) when hp < 1");
+        assert_eq!(g.shots.len(), 0, "non-heavy shot consumed by enemy");
+        assert_eq!(g.score, score_before, "score/drop deferred to FUN_2e350");
+        assert!(g.effects.len() > effects_before, "shot impact effect spawned");
+        assert!(!g.effects.last().unwrap().started, "new effect processed next 2dfc0");
+        g.update_enemies(&assets);
+        assert!(g.enemies.is_empty(), "FUN_2e350 detonates hit/hp<=0 enemy");
+        assert!(g.score > score_before, "score awarded on enemy detonation");
+
+        // Heavy shot (kind 2) sets hp=0, pierces all enemies and keeps flying.
+        let mut g2 = isolated_level(&assets);
+        g2.spawn_interval = 99999;
+        g2.spawn_timer = 99999;
+        g2.spawn_enemy(&assets, 0, 160.0, 60.0);
+        g2.spawn_enemy(&assets, 0, 160.0, 60.0);
+        let er = g2.enemy_hit_rect(&assets, 0);
+        let cx = (er.x1 + er.x2) * 0.5;
+        let cy = (er.y1 + er.y2) * 0.5;
+        let probe = Shot { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, kind: 2 };
+        let sr0 = g2.shot_rect(&assets, &probe);
+        let smx = (sr0.x1 + sr0.x2) * 0.5;
+        let smy = (sr0.y1 + sr0.y2) * 0.5;
+        g2.shots.push(Shot { x: cx - smx, y: cy + 2.0 - smy, vx: 0.0, vy: -2.0, kind: 2 });
+        g2.update_shots(&assets);
+        assert_eq!(g2.enemies.len(), 2);
+        for e in &g2.enemies {
+            assert!(e.hit && e.hp == 0, "heavy shot kills every overlapping enemy");
+        }
+        assert_eq!(g2.shots.len(), 1, "heavy shot pierces enemies and survives");
+        g2.update_enemies(&assets);
+        assert!(g2.enemies.is_empty());
+        assert_eq!(g2.shots.len(), 1);
+    }
+
+    #[test]
+    fn spell_sound_ids_and_semantics() {
+        let assets = Assets::test_assets();
+        // Corrected original SPELL_SFX IDs (0-based spell indices).
+        assert_eq!(SPELL_SFX[4], 27);  // Deflater 0x1b
+        assert_eq!(SPELL_SFX[8], 28);  // Pumper 0x1c
+        assert_eq!(SPELL_SFX[10], 28); // Speed Ball 0x1c
+        assert_eq!(SPELL_SFX[11], 27); // Slow Ball 0x1b
+        assert_eq!(SPELL_SFX[22], 27); // Shrinker 0x1b
+
+        // Pickup spawn plays SFX 0x1d.
+        let mut g = isolated_level(&assets);
+        let _ = g.drain_sfx();
+        g.spawn_pickup(&assets, 5, 1, 160.0, 100.0);
+        assert!(g.drain_sfx().iter().any(|&id| id == 0x1d));
+
+        // Multiplier exponent is not clamped; score shifts use (exp & 0x1f).
+        let mut g = isolated_level(&assets);
+        g.score_exp = 0;
+        g.apply_spell(&assets, 2, 20);
+        assert_eq!(g.score_exp, 20);
+        g.score = 0;
+        g.add_score(1);
+        assert_eq!(g.score, 1u32 << 20);
+        g.score_exp = 31;
+        g.score = 0;
+        g.add_score(1);
+        assert_eq!(g.score, 1u32 << 31);
+        g.score_exp = 32;
+        g.score = 0;
+        g.add_score(1);
+        assert_eq!(g.score, 1u32, "exponent is masked to 5 bits");
+        g.score_exp = 0;
+        g.apply_spell(&assets, 2, 40); // wraps short as in original
+        assert_eq!(g.score_exp, (40i16) as i32);
+
+        // Speed/Slow zero-vy behavior: Speed with vy=0 turns it negative
+        // (-4 units/frame); Slow with vy=0 turns it positive (+4 units/frame).
+        let mut g = isolated_level(&assets);
+        g.balls.push(Ball {
+            x: 100.0, y: 100.0, vx: 1.0, vy: 0.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
+        });
+        g.apply_spell(&assets, 10, 1);
+        assert_eq!(g.balls[0].vx, 1.25);
+        assert_eq!(g.balls[0].vy, -0.25);
+        g.balls[0].vx = 1.0; g.balls[0].vy = 0.0;
+        g.apply_spell(&assets, 11, 1);
+        assert_eq!(g.balls[0].vx, 0.75);
+        // The original vy<1 path clamps to [-40,-4], so +4 is clamped to -4.
+        assert_eq!(g.balls[0].vy, -0.25);
+
+        // Glue effect timing: 5 records * 10 frames; activation on frame 50.
+        let mut g = isolated_level(&assets);
+        g.apply_spell(&assets, 5, 1);
+        assert_eq!(g.glue_anim_timer, 50);
+        assert!(!g.glue_active);
+        for _ in 0..49 {
+            g.advance_glue_timer();
+            assert!(!g.glue_active);
+        }
+        assert_eq!(g.glue_anim_timer, 1);
+        g.advance_glue_timer();
+        assert_eq!(g.glue_anim_timer, 0);
+        assert!(g.glue_active);
+    }
+
+    #[test]
+    fn bier_cag_and_reactor_fidelity() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        let sp3 = assets.rack.get(g.racket_sprite_at_size(3)).unwrap();
+        let half = ((sp3.w as i32 - 2).max(0) >> 1) as f32;
+        let min_x = LEFT + half;
+        let max_x = RIGHT - half;
+
+        // Bier first activation immediately re-seats the racket mirrored
+        // around the racket bounds: x=(min_x+max_x)-pointer_x, y=pointer_y.
+        g.pointer_valid = true;
+        g.pointer_x = 140.0;
+        g.pointer_y = 100.0;
+        g.invert_timer = 0;
+        g.apply_spell(&assets, 3, 1);
+        assert_eq!(g.invert_timer, 64);
+        assert_eq!(g.racket_cx, (min_x + max_x - 140.0).clamp(min_x, max_x).round());
+        assert_eq!(g.racket_cy, 188.0, "normal y is clamped to 188");
+        // Re-catching while active only adds timer, no re-seat.
+        g.pointer_x = 120.0;
+        let rx = g.racket_cx;
+        g.apply_spell(&assets, 3, 1);
+        assert_eq!(g.invert_timer, 128);
+        assert_eq!(g.racket_cx, rx);
+
+        // Expiry frame still places racket at mirrored pointer; next frame
+        // normal pointer following resumes.
+        g.pointer_x = 150.0;
+        g.invert_timer = 1;
+        let inp = GameInput {
+            mouse_valid: true, mouse_x: 150.0, mouse_y: 100.0,
+            ..GameInput::default()
+        };
+        g.racket_spawn_anim = false;
+        g.update_racket(&assets, &inp);
+        assert_eq!(g.invert_timer, 0);
+        assert_eq!(g.racket_cx, (min_x + max_x - 150.0).clamp(min_x, max_x).round());
+        assert_eq!(g.racket_cy, 188.0);
+        g.update_racket(&assets, &inp);
+        assert_eq!(g.racket_cx, 150.0f32.clamp(min_x, max_x).round());
+
+        // C.A.G. activation clears Bier and re-seats at the mirrored pointer
+        // position with clamped pointer y; clears cage timer.
+        let mut g = isolated_level(&assets);
+        g.pointer_valid = true;
+        g.pointer_x = 140.0;
+        g.pointer_y = 100.0;
+        g.invert_timer = 100;
+        g.cage_timer = 50;
+        g.apply_spell(&assets, 12, 1);
+        assert_eq!(g.cag_timer, 1024);
+        assert_eq!(g.invert_timer, 0);
+        assert_eq!(g.cage_timer, 0);
+        assert_eq!(g.racket_cx, (min_x + max_x - 140.0).clamp(min_x, max_x).round());
+        assert_eq!(g.racket_cy, 188.0);
+
+        // C.A.G. targets the lowest non-glued ball or allowed pickup (skipping
+        // spells {1,3,4,9,11,14,18,22}) and moves x by up to 8 px/frame.
+        g.balls.clear();
+        g.pickups.clear();
+        g.enemies.clear();
+        // Pickup scanning in FUN_2ae30 requires the first ball to move up;
+        // keep a high ball with vy < 0 so the lower pickup wins the target.
+        g.balls.push(Ball {
+            x: 160.0, y: 50.0, vx: 0.0, vy: -1.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
+        });
+        g.racket_cx = 160.0;
+        g.racket_cy = 188.0;
+        g.racket_prev_x = 160.0;
+        g.racket_prev2_x = 160.0;
+        g.cag_timer = 100;
+        g.spawn_pickup(&assets, 5, 1, 100.0, 120.0); // allowed
+        g.spawn_pickup(&assets, 1, 1, 220.0, 170.0); // excluded Knife
+        let inp = GameInput::default();
+        g.update_racket(&assets, &inp);
+        assert_eq!(g.cag_timer, 99);
+        assert_eq!(g.racket_cx, 152.0, "CAG chases allowed pickup, ignoring Knife");
+        // Excluded-only pickup is ignored (racket does not chase it).
+        g.pickups.clear();
+        g.spawn_pickup(&assets, 1, 1, 220.0, 170.0);
+        g.balls[0].x = 160.0;
+        g.balls[0].vy = -1.0;
+        g.cag_timer = 100;
+        g.racket_cx = 160.0;
+        g.racket_prev_x = 160.0;
+        g.update_racket(&assets, &inp);
+        assert_eq!(g.racket_cx, 160.0);
+        // CAG still tracks on the frame its timer hits zero.
+        g.pickups.clear();
+        g.balls.clear();
+        g.balls.push(Ball {
+            x: 140.0, y: 100.0, vx: 0.0, vy: 0.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
+        });
+        g.cag_timer = 1;
+        g.racket_cx = 160.0;
+        g.racket_prev_x = 160.0;
+        g.update_racket(&assets, &inp);
+        assert_eq!(g.cag_timer, 0);
+        assert_eq!(g.racket_cx, 152.0);
+
+        // Reactor: first activation moves y to home 188 and sets flag; repeat
+        // activation does not reset y after the player has flown up.
+        let mut g = isolated_level(&assets);
+        g.reactor = false;
+        g.racket_cy = 120.0;
+        g.apply_spell(&assets, 13, 1);
+        assert!(g.reactor);
+        assert_eq!(g.racket_cy, 188.0);
+        g.racket_spawn_anim = false;
+        g.racket_prev_x = g.racket_cx;
+        g.racket_prev2_x = g.racket_cx;
+        let inp = GameInput {
+            mouse_valid: true, mouse_x: g.racket_cx, mouse_y: 100.0,
+            ..GameInput::default()
+        };
+        g.update_racket(&assets, &inp);
+        assert_eq!(g.racket_cy, 100.0, "Reactor allows vertical pointer movement");
+        g.apply_spell(&assets, 13, 1);
+        assert_eq!(g.racket_cy, 100.0, "re-catching Reactor must not reset y");
+    }
+
+    #[test]
+    fn boss_hud_hit_feedback_flash_and_sfx() {
+        let assets = Assets::test_assets();
+        let mut g = Game::new(&assets, 0, 5000);
+        g.debug_start_boss(&assets, 1);
+        g.boss_prev_boss_hp = 100;
+        g.boss_prev_player_hp = 100;
+        g.boss_hp = 100;
+        g.player_hp = 100;
+        g.boss_flash = 0;
+        g.drain_sfx();
+        // Boss energy change: clamp/update + flash +=12 + SFX 0x29.
+        g.boss_hp = 96;
+        g.boss_hud_feedback();
+        let sfx = g.drain_sfx();
+        assert!(sfx.iter().any(|&id| id == 0x29));
+        assert_eq!(g.boss_prev_boss_hp, 96);
+        assert_eq!(g.boss_flash_draw, 12, "pulse applied this frame");
+        assert_eq!(g.boss_flash, 11, "counter decays by one per frame");
+        // Next frame with no hp change applies the decremented value.
+        g.boss_hud_feedback();
+        assert_eq!(g.boss_flash_draw, 11);
+        assert_eq!(g.boss_flash, 10);
+        // Player energy change: flash is reset to 1 + SFX 0x2d.
+        g.player_hp = 90;
+        g.boss_hud_feedback();
+        let sfx2 = g.drain_sfx();
+        assert!(sfx2.iter().any(|&id| id == 0x2d));
+        assert_eq!(g.boss_prev_player_hp, 90);
+        assert_eq!(g.boss_flash_draw, 1);
+        assert_eq!(g.boss_flash, 0);
+        // Negative boss hp is clamped to 0 and mouth timer set to 5000.
+        g.boss_hp = -3;
+        g.boss_hud_feedback();
+        assert_eq!(g.boss_hp, 0);
+        assert_eq!(g.boss_mouth_timer, 5000);
+    }
+
+    #[test]
+    fn escape_immediately_costs_life_without_death_animation() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        g.spawn_interval = 99999;
+        g.spawn_timer = 99999;
+        g.breakable = 1;
+        g.lives = 2;
+        g.balls.push(Ball {
+            x: 100.0, y: 50.0, vx: 0.0, vy: 0.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
+        });
+        let mut inp = GameInput::default();
+        inp.escape_pressed = true;
+        let st = g.update(&assets, &inp);
+        assert_eq!(st, GameStatus::Continue);
+        assert_eq!(g.lives, 1);
+        assert!(!g.death_anim, "Escape goes straight to cleanup, not animation");
+        assert!(g.racket_spawn_anim, "level resets/respawns immediately");
+        assert!(g.balls.len() == 1 && g.balls[0].glued);
+
+        g.lives = 0;
+        let st2 = g.update(&assets, &inp);
+        assert_eq!(st2, GameStatus::GameOver);
+        assert_eq!(g.lives, -1);
+        assert!(!g.death_anim);
+    }
+
+    #[test]
+    fn pause_key_semantics_match_original() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        g.breakable = 1;
+        g.balls.push(Ball {
+            x: 100.0, y: 50.0, vx: 0.0, vy: 0.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
+        });
+        // Space is the glued-ball release key, not a pause key.
+        let mut inp = GameInput::default();
+        inp.space_pressed = true;
+        let _ = g.update(&assets, &inp);
+        assert!(!g.paused, "Space must not pause normal gameplay");
+        // P pauses.
+        inp = GameInput::default();
+        inp.p_pressed = true;
+        let _ = g.update(&assets, &inp);
+        assert!(g.paused);
+        // Pause screen resumes on any of the original resume inputs.
+        inp = GameInput::default();
+        inp.space_pressed = true;
+        let _ = g.update(&assets, &inp);
+        assert!(!g.paused, "Space resumes the pause screen");
+        inp = GameInput::default();
+        inp.p_pressed = true;
+        let _ = g.update(&assets, &inp);
+        assert!(g.paused);
+        inp = GameInput::default();
+        inp.left_pressed = true;
+        let _ = g.update(&assets, &inp);
+        assert!(!g.paused, "left mouse click resumes the pause screen");
+    }
+
+    #[test]
+    fn cag_pickup_scan_requires_first_ball_moving_up() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        g.cag_timer = 100;
+        g.balls.push(Ball {
+            x: 40.0, y: 100.0, vx: 0.0, vy: 1.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
+        });
+        // Allowed pickup (Extender) is lower than the ball. With first ball
+        // vy >= 0 the original skips the pickup scan and targets the ball.
+        g.spawn_pickup(&assets, 0, 1, 280.0, 110.0);
+        let inp = GameInput::default();
+        g.update_racket(&assets, &inp);
+        assert_eq!(g.racket_cx, 152.0, "targeted ball at x=40, not pickup at x=280");
+        // First ball moving up enables the pickup scan; pickup y=110 wins.
+        g.racket_cx = 160.0;
+        g.balls[0].vy = -1.0;
+        g.update_racket(&assets, &inp);
+        assert_eq!(g.racket_cx, 168.0, "pickup below the ball is targeted when vy < 0");
+    }
+
+    #[test]
+    fn bulb_palette_fade_matches_original_factor_ramp() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        assert_eq!(g.bulb_dim_factor(), 256);
+        g.apply_spell(&assets, 9, 1);
+        assert_eq!(g.bulb_timer, 128);
+        assert_eq!(g.bulb_dim_factor(), 63, "activation dims to 63/256");
+        g.bulb_timer = 127;
+        assert_eq!(g.bulb_dim_factor(), 128, "fade starts at 128/256");
+        g.bulb_timer = 1;
+        assert_eq!(g.bulb_dim_factor(), 254);
+        g.bulb_timer = 0;
+        assert_eq!(g.bulb_dim_factor(), 256);
+
+        let mut c = Canvas::new(2, 1);
+        assert_eq!(c.dim, 256);
+        c.dim = 63;
+        c.set(0, 0, 0xffffff);
+        assert_eq!(c.pix[0], 0x3e3e3e);
+        c.dim = 128;
+        c.set(1, 0, 0xffffff);
+        assert_eq!(c.pix[1], 0x7f7f7f);
+    }
+
+    #[test]
+    fn pickup_handler_score_order_and_dynamic_collect_flags() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        g.breakable = 1;
+        let r = g.racket_full_rect(&assets);
+        let cx = (r.x1 + r.x2) * 0.5;
+        let cy = (r.y1 + r.y2) * 0.5;
+
+        // Interrogation (21) selects spell index 2 (Multiplier) when
+        // (frame >> 2) & 31 == 2. The original scores the pickup after the
+        // handler runs, so the 2 points use the new exponent (2 << 1 = 4).
+        g.frame = 8;
+        g.score = 0;
+        g.highscore = 0;
+        g.score_exp = 0;
+        g.spawn_pickup(&assets, 21, 1, cx, cy - 1.0);
+        let inp = GameInput::default();
+        g.update_pickups(&assets, &inp);
+        assert!(g.pickups.is_empty());
+        assert_eq!(g.score_exp, 1);
+        assert_eq!(g.score, 4, "pickup score uses exponent after spell handler");
+
+        // Original checks the racket death/spawn flags for each pickup in the
+        // loop. A fatal Knife first must prevent collecting an overlapping
+        // second pickup in the same frame.
+        g.score = 0;
+        g.highscore = 0;
+        g.score_exp = 0;
+        g.shields = 0;
+        g.cag_timer = 0;
+        g.death_anim = false;
+        g.racket_spawn_anim = false;
+        g.pickups.clear();
+        g.spawn_pickup(&assets, 1, 1, cx, cy - 1.0);
+        g.spawn_pickup(&assets, 2, 1, cx, cy - 1.0);
+        g.update_pickups(&assets, &inp);
+        assert!(g.death_anim, "fatal Knife starts death animation");
+        assert_eq!(g.pickups.len(), 1, "second pickup stays uncollected");
+        assert_eq!(g.score_exp, 0, "second pickup's spell was not applied");
+        assert_eq!(g.score, 2, "only the Knife pickup scored 2 points");
+    }
+
+    #[test]
+    fn level_60_ends_without_boss6_and_checkpoint6_starts_hidden_boss6() {
+        let assets = Assets::test_assets();
+
+        // Finishing level index 59 (level 60) goes straight to the ending:
+        // FUN_22c54 sets the end flag at counter 60 before boss/horde checks.
+        let mut g = isolated_level(&assets);
+        g.level_index = 59;
+        g.load_level(&assets, 59);
+        g.cells.iter_mut().for_each(|c| { c.btype = 0; c.flags = 0; });
+        g.breakable = 0;
+        g.pickups.clear();
+        g.balls.clear();
+        g.spawn_glued_ball(&assets);
+        g.racket_spawn_anim = false;
+        g.death_anim = false;
+        g.intro_stage = 0;
+        g.intro_enabled = false;
+        let inp = GameInput::default();
+        let st = g.update(&assets, &inp);
+        assert_eq!(st, GameStatus::Victory);
+        assert_eq!(g.phase as i32, Phase::Normal as i32);
+        assert_eq!(g.boss_id, 0, "no boss 6 is scheduled after level 60");
+        assert!(g.generated_code.is_none());
+
+        // Checkpoint group 6 starts hidden boss 6; FUN_22c54 clamps the level
+        // counter 60 to 59 and after boss 6's defeat FUN_00013fec generates
+        // group 5 (59/10), then the final normal level 59 is loaded.
+        let mut h = Game::new_with_lives(&assets, 59, 4, 5000);
+        h.level_index = 58;
+        h.debug_start_boss(&assets, 6);
+        assert_eq!(h.phase as i32, Phase::Boss as i32);
+        assert_eq!(h.boss_id, 6);
+        h.boss_hp = 0;
+        h.boss_prev_boss_hp = h.boss_max_hp;
+        h.boss_prev_player_hp = 100;
+        h.player_hp = 100;
+        h.boss_end_state = 1;
+        h.boss_end_timer = 0.5;
+        h.boss_explode_timer = 1000.0;
+        h.boss_fade = 0.0;
+        let st = h.update_with_dt(&assets, &inp, 100.0);
+        assert_eq!(st, GameStatus::Continue);
+        assert_eq!(h.phase as i32, Phase::Normal as i32);
+        assert_eq!(h.level_index, 59, "boss 6 leads into the final normal level");
+        assert_eq!(h.checkpoint, 5, "13fec computes 59/10 = 5");
+        assert_eq!(h.generated_code.as_deref(), Some("BBDC"));
+    }
+
+    #[test]
+    fn non_heavy_shot_hits_all_covered_brick_columns() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        g.breakable = 2;
+        // Row 9 bricks are at y=96..103. Test shot sprite is 7x7 with dx=-2,
+        // dy=-4: full rect for (30,100) is x 28..33, y 96..101, covering
+        // columns 0 (x16..31) and 1 (x32..47) while centred on row 9.
+        let row = 9usize;
+        let idx0 = row * 18;
+        let idx1 = idx0 + 1;
+        g.cells[idx0].btype = 1;
+        g.cells[idx1].btype = 1;
+        g.score = 0;
+        g.highscore = 0;
+        g.score_exp = 0;
+        g.shots.push(Shot { x: 30.0, y: 100.0, vx: 0.0, vy: 0.0, kind: 0 });
+        g.update_shots(&assets);
+        assert_eq!(g.cells[idx0].btype, 0, "first covered column destroyed");
+        assert_eq!(g.cells[idx1].btype, 0, "second covered column also destroyed");
+        assert_eq!(g.score, 2);
+        assert_eq!(g.breakable, 0);
+        assert!(g.shots.is_empty(), "non-heavy shot removed after scanning all columns");
+    }
+
+    #[test]
+    fn cag_multiball_selection_matches_original_mixed_unit_compare() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        g.racket_cx = 160.0;
+        g.racket_cy = 188.0;
+        g.racket_prev_x = 160.0;
+        g.racket_prev2_x = 160.0;
+        g.cag_timer = 100;
+        // Original compares the next ball's fixed-point y against the previous
+        // selected pixel y (`cmp dx, di`): ball 1 selects y=100 px; ball 2's
+        // fixed y=90*16=1440 > 100, so ball 2 (x=280, higher on screen) wins.
+        g.balls.push(Ball {
+            x: 40.0, y: 100.0, vx: 0.0, vy: 0.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
+        });
+        g.balls.push(Ball {
+            x: 280.0, y: 90.0, vx: 0.0, vy: 0.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
+        });
+        g.update_racket(&assets, &GameInput::default());
+        assert_eq!(g.racket_cx, 168.0,
+            "mixed-unit compare selects the second ball at x=280, not lowest x=40");
+    }
+
+    #[test]
+    fn knife_sfx_only_plays_inside_original_guard() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        g.cag_timer = 100;
+        g.shields = 0;
+        g.death_anim = false;
+        g.drain_sfx();
+        g.apply_spell(&assets, 1, 1);
+        assert!(g.drain_sfx().is_empty(), "CAG-active blocked Knife must be silent");
+        assert_eq!(g.shields, 0);
+        assert!(!g.death_anim);
+
+        g.cag_timer = 0;
+        g.shields = 1;
+        g.apply_spell(&assets, 1, 1);
+        assert!(g.drain_sfx().iter().any(|&id| id == 27), "guarded Knife plays SFX 0x1b");
+        assert_eq!(g.shields, 0);
+        assert!(!g.death_anim);
+    }
+
+    #[test]
+    fn boss_escape_checked_after_frame_and_win_takes_priority() {
+        let assets = Assets::test_assets();
+        // Boss dies and its end timer expires on the same frame Escape is
+        // pressed: original checks win before Escape, so the win resolves.
+        let mut g = Game::new(&assets, 0, 5000);
+        g.level_index = 9;
+        g.debug_start_boss(&assets, 1);
+        g.boss_bullets.clear();
+        g.boss_hp = 0;
+        g.boss_prev_boss_hp = g.boss_max_hp;
+        g.boss_prev_player_hp = 100;
+        g.player_hp = 100;
+        g.boss_end_state = 1;
+        g.boss_end_timer = 0.5;
+        g.boss_explode_timer = 1000.0;
+        g.boss_fade = 0.0;
+        let mut inp = GameInput::default();
+        inp.escape_pressed = true;
+        let st = g.update_with_dt(&assets, &inp, 100.0);
+        assert_eq!(st, GameStatus::Continue, "win beats Escape on final timer frame");
+        assert_eq!(g.phase as i32, Phase::Normal as i32);
+        assert_eq!(g.level_index, 10);
+        assert_eq!(g.generated_code.as_deref(), Some("ABD8"));
+
+        // Escape during the fight returns failure after the frame updates.
+        let mut g2 = Game::new(&assets, 0, 5000);
+        g2.debug_start_boss(&assets, 1);
+        g2.boss_bullets.clear();
+        g2.boss_spacing_timer = 7;
+        let mut inp2 = GameInput::default();
+        inp2.escape_pressed = true;
+        let st2 = g2.update_with_dt(&assets, &inp2, 10.0);
+        assert_eq!(st2, GameStatus::GameOver);
+        assert!((g2.boss_end_timer - 3800.0).abs() < 0.01,
+            "no end state: original 3800 ms init timer untouched by Escape check");
+    }
+
+    #[test]
+    fn transpa_cutoff_checked_before_ball_movement() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        g.transpa_timer = 0;
+        g.balls.push(Ball {
+            x: 100.0, y: 151.5, vx: 0.0, vy: 1.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: true, hit_count: 0, transpa_draw: false,
+        });
+        let inp = GameInput::default();
+        g.update_balls(&assets, &inp);
+        assert_eq!(g.balls[0].y, 152.5);
+        assert!(g.balls[0].transpa,
+            "pre-move y<=152 keeps transpa flag for this frame");
+        assert_eq!(g.ball_sprite_idx(&g.balls[0]), 13);
+        g.update_balls(&assets, &inp);
+        assert_eq!(g.balls[0].y, 153.5);
+        assert!(!g.balls[0].transpa, "pre-move y>152 clears flag before moving");
+        assert!(g.balls[0].transpa_draw,
+            "cutoff frame keeps the already-selected transpa sprite");
+        assert_eq!(g.ball_sprite_idx(&g.balls[0]), 13);
+        g.update_balls(&assets, &inp);
+        assert_eq!(g.balls[0].y, 154.5);
+        assert!(!g.balls[0].transpa_draw);
+        assert_eq!(g.ball_sprite_idx(&g.balls[0]), 1,
+            "next frame uses normal ball sprite");
     }
 }
