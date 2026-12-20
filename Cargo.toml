@@ -1,6 +1,6 @@
 [package]
 name = "krypton-egg-rs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Cross-platform unofficial Rust reimplementation of Krypton Egg (1994); requires user-supplied KE.RSC"
 license = "GPL-3.0-or-later"
