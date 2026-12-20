@@ -1957,7 +1957,6 @@ impl Game {
         // and the pickup's current animated sprite full box.
         let r_rect = self.racket_full_rect(assets);
         let speed = if self.phase == Phase::Normal { 1.0 } else { 2.0 };
-        let can_collect = !self.racket_spawn_anim && !self.death_anim;
         let mut i = 0;
         while i < self.pickups.len() {
             let (spell, strength, frame, x, y) = {
@@ -1988,10 +1987,14 @@ impl Game {
             let (sidx, _) = SPELL_ICONS[spell][frame];
             let sp = assets.spell.get(sidx as usize).unwrap();
             let pr = Self::full_sprite_rect(sp, x, y);
+            // Original FUN_2d470 re-checks the racket spawn/death flags inside
+            // the loop for each pickup, and invokes the spell handler before
+            // awarding the pickup's 2-point score.
+            let can_collect = !self.racket_spawn_anim && !self.death_anim;
             if can_collect && y < 0xc3 as f32 && Self::rects_overlap(&pr, &r_rect) {
                 self.pickups.remove(i);
-                self.add_score(2);
                 self.apply_spell(assets, spell, strength);
+                self.add_score(2);
                 continue;
             }
             i += 1;
@@ -2389,11 +2392,13 @@ impl Game {
     fn update_boss(&mut self, assets: &Assets, inp: &GameInput) -> GameStatus {
         let dt = self.frame_dt_ms;
 
-        // Original FUN_299b8 polls mouse before FUN_2a6ec; the player ship
-        // and firing use the smoothed logical pointer (8/9). While the player
-        // is dead FUN_29da0 freezes the pointer at its death position.
+        // Original boss screen initialization (routine at 0x29800, missed by
+        // the decompiler) installs pointer bounds via
+        // 1e81c(4, 16, 4, 149): x is locked to 4 and y is bounded 16..149,
+        // with initial position 1e854(4, 82). The ship therefore only moves
+        // vertically. While the player is dead FUN_29da0 freezes the pointer.
+        self.boss_player_x = 4.0;
         if self.player_hp > 0 && inp.mouse_valid {
-            self.boss_player_x = inp.mouse_x.round().clamp(0.0, (W - 1) as f32);
             self.boss_player_y = inp.mouse_y.round().clamp(16.0, 149.0);
         }
 
@@ -2453,7 +2458,7 @@ impl Game {
                     // with +/-16 jitter; original draws y jitter first.
                     let yj = (self.rand_range(33) as i32 - 16) as f32;
                     let xj = (self.rand_range(33) as i32 - 16) as f32;
-                    let x = self.boss_player_x.round() + 4.0 + xj;
+                    let x = 4.0 + 4.0 + xj;
                     let y = self.boss_player_y.round() + 8.0 + yj;
                     self.spawn_boss_explosion(x, y, 0.0, 0.0);
                     self.boss_explode_timer = 500.0; // 0x1f4 ms
@@ -2467,8 +2472,12 @@ impl Game {
                     if self.score > self.highscore {
                         self.highscore = self.score;
                     }
-                    self.checkpoint = self.boss_id.min(6);
-                    self.generated_code = Some(Self::checkpoint_code(self.lives, self.boss_id * 10));
+                    // FUN_00013fec uses level_counter/10: after a normal boss
+                    // this equals the boss ordinal; on the hidden checkpoint-6
+                    // bonus boss the counter is clamped to 59, so it yields 5.
+                    let cp_group = ((self.level_index + 1) / 10).min(6);
+                    self.checkpoint = cp_group;
+                    self.generated_code = Some(Self::checkpoint_code(self.lives, cp_group * 10));
                     return self.advance_after_clear(assets);
                 } else {
                     // Player died and boss survived the end sequence.
@@ -2492,7 +2501,8 @@ impl Game {
             self.boss_spacing_timer -= 1;
             if self.boss_spacing_timer < 1 {
                 self.boss_spacing_timer = 7;
-                let px = self.boss_player_x.round() as i32;
+                // Pointer x is bounded to 4..4 by the boss screen's 1e81c call.
+                let px = 4i32;
                 let py = self.boss_player_y.round() as i32;
                 let jitter = self.rand_range(61) as i32 - 30;
                 let vx_units = ((px - 246) * 16) / 40;
@@ -2533,7 +2543,7 @@ impl Game {
         // Only up/down arrows adjust the remaining pointer coordinate.
         if inp.up_arrow { self.boss_player_y -= 4.0; }
         if inp.down_arrow { self.boss_player_y += 4.0; }
-        self.boss_player_x = self.boss_player_x.clamp(0.0, (W - 1) as f32).round();
+        self.boss_player_x = 4.0;
         self.boss_player_y = self.boss_player_y.round().clamp(16.0, 149.0);
 
         if self.boss_fire_cool {
@@ -2543,14 +2553,14 @@ impl Game {
         let heavy = inp.left_pressed || inp.space_pressed;
         let light = inp.right_pressed || inp.ctrl_pressed;
         if heavy {
-            let px = self.boss_player_x;
+            let px = 4.0;
             let py = self.boss_player_y;
             self.spawn_boss_bullet(0, 4, px, py, 4.0, 0.0);
             self.boss_recoil = -7;
             self.boss_fire_cool = true;
             self.sfx(42); // 0x2a KEFIRCAN
         } else if light {
-            let px = self.boss_player_x;
+            let px = 4.0;
             let py = self.boss_player_y;
             self.spawn_boss_bullet(0, 1, px, py, 6.0, 1.5);
             self.spawn_boss_bullet(0, 1, px, py, 6.0, -1.5);
@@ -2617,9 +2627,9 @@ impl Game {
                     }
                 }
             } else {
-                // Player ship hitbox at pointer (x,y) with margins 4,4,4,4:
-                // x1=pointer_x+4, x2=pointer_x+12, y1=pointer_y-12, y2=pointer_y+13.
-                let px = self.boss_player_x.round();
+                // Player ship hitbox at pointer (4,y) with margins 4,4,4,4:
+                // x1=8, x2=16, y1=pointer_y-12, y2=pointer_y+13.
+                let px = 4.0;
                 let py = self.boss_player_y.round();
                 let ship = Rect {
                     x1: px + 4.0,
@@ -2688,6 +2698,12 @@ impl Game {
             self.load_level(assets, next);
             return GameStatus::Continue;
         }
+        // FUN_22c54 sets the end-of-game flag as soon as the counter reaches
+        // 60, before either the boss or horde checks; there is no boss 6 in
+        // normal progression (boss 6 is only reachable via checkpoint code 6).
+        if completed_num >= 60 {
+            return self.finish_game();
+        }
         // Boss after multiples of 10
         if completed_num % 10 == 0 && !self.boss_disabled {
             self.start_boss(assets, completed_num / 10);
@@ -2700,9 +2716,6 @@ impl Game {
             return GameStatus::Continue;
         }
         let next = self.level_index + 1;
-        if next >= 60 {
-            return self.finish_game();
-        }
         self.phase = Phase::Normal;
         self.load_level(assets, next);
         GameStatus::Continue
@@ -3147,7 +3160,7 @@ impl Game {
             canvas.draw_sprite(&assets.monst, sidx, b.x.floor() as i32, b.y.floor() as i32, &assets.pal_monst);
         }
         // player ship sprite25 at (pointer_x + recoil, pointer_y)
-        let px = self.boss_player_x.round() as i32 + self.boss_recoil as i32;
+        let px = 4 + self.boss_recoil as i32;
         let py = self.boss_player_y.round() as i32;
         canvas.draw_sprite(&assets.monst, 25, px, py, &assets.pal_monst);
         // explosion particles (script 0x48b38, sprites 1..21)
@@ -3906,11 +3919,13 @@ mod tests {
     }
 
     #[test]
-    fn boss_head_aim_uses_pointer_xy() {
+    fn boss_head_aim_uses_pointer_y_and_locked_x() {
         let assets = Assets::test_assets();
         let mut g = Game::new(&assets, 0, 5000);
         g.debug_start_boss(&assets, 1);
         g.boss_bullets.clear();
+        // Boss screen pointer bounds lock x to 4..4; even a stray x value
+        // must not change the aimed x velocity.
         g.boss_player_x = 100.0;
         g.boss_player_y = 50.0;
         g.boss_mouth_timer = 0;
@@ -3923,9 +3938,9 @@ mod tests {
         assert_eq!(b.owner, 1);
         assert_eq!(b.damage, g.boss_shot_damage);
         assert_eq!((b.x, b.y), (246.0, 86.0));
-        // ((100-246)*16)/40 = -2336/40 = -58 (truncation toward zero);
-        // stored velocity units are 1/16 px/frame.
-        assert_eq!(b.vx, -58.0 / 16.0);
+        // ((4-246)*16)/40 = -3872/40 = -96 (truncation toward zero);
+        // stored velocity units are 1/16 px/frame (-6 px/frame).
+        assert_eq!(b.vx, -96.0 / 16.0);
         let base_units = ((50 - 86) * 16) / 40;
         let lo = ((50 - 86 - 30) * 16) / 40;
         let hi = ((50 - 86 + 30) * 16) / 40;
@@ -3951,13 +3966,13 @@ mod tests {
         inp.left_pressed = true;
         let st = g.update(&assets, &inp);
         assert_eq!(st, GameStatus::Continue);
-        assert_eq!(g.boss_player_x, 123.0);
+        assert_eq!(g.boss_player_x, 4.0, "boss pointer x is bounded to 4..4");
         assert_eq!(g.boss_player_y, 77.0);
         assert_eq!(g.boss_recoil, -7);
         assert_eq!(g.boss_bullets.len(), 1);
         let b = &g.boss_bullets[0];
         assert_eq!((b.owner, b.damage), (0, 4));
-        assert_eq!((b.x, b.y), (123.0, 77.0), "heavy shot spawns at pointer, no recoil");
+        assert_eq!((b.x, b.y), (4.0, 77.0), "heavy shot spawns at pointer (4, y), no recoil");
         assert_eq!((b.vx, b.vy), (4.0, 0.0));
         assert_eq!(g.boss_fire_cool, true);
 
@@ -3969,7 +3984,7 @@ mod tests {
         g.boss_mouth_timer = 200;
         let _ = g.update(&assets, &inp);
         assert_eq!(g.boss_bullets.len(), 1);
-        assert_eq!(g.boss_bullets[0].x, 127.0, "player shot moves only on later frames");
+        assert_eq!(g.boss_bullets[0].x, 8.0, "player shot moves only on later frames");
         assert!(!g.boss_fire_cool);
 
         // Light double shot: damage 1, vx 6, vy +1.5 / -1.5, recoil -4.
@@ -3986,37 +4001,37 @@ mod tests {
         for (idx, vy) in [(0usize, 1.5f32), (1, -1.5)] {
             let bb = &g.boss_bullets[idx];
             assert_eq!((bb.owner, bb.damage), (0, 1));
-            assert_eq!((bb.x, bb.y), (200.0, 100.0));
+            assert_eq!((bb.x, bb.y), (4.0, 100.0));
             assert_eq!(bb.vx, 6.0);
             assert_eq!(bb.vy, vy);
         }
 
-        // Boss ship collision uses the arbitrary pointer x/y:
-        // ship rect x = pointer_x+4..pointer_x+12, y = pointer_y-12..+13.
+        // Boss ship collision uses the original pointer (x=4, y):
+        // ship rect x = 8..16, y = pointer_y-12..+13.
         let probe = BossBullet { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, owner: 1, damage: 10, frame: 0, timer: 4 };
         let br0 = Game::boss_bullet_rect(&probe, &assets);
         let midx = (br0.x1 + br0.x2) * 0.5;
         let midy = (br0.y1 + br0.y2) * 0.5;
         g.boss_bullets.clear();
-        g.boss_player_x = 200.0;
+        g.boss_player_x = 200.0; // ignored: pointer x is locked to 4
         g.boss_player_y = 80.0;
-        g.player_hp = 100;
-        g.boss_bullets.push(BossBullet {
-            x: 200.0 + 8.0 - midx, y: 80.0 + 1.0 - midy,
-            vx: 0.0, vy: 0.0, owner: 1, damage: 10, frame: 0, timer: 4,
-        });
-        g.update_boss_bullets(&assets);
-        assert_eq!(g.player_hp, 90, "boss bullet must hit ship at arbitrary pointer x");
-        assert!(g.boss_bullets.is_empty());
-        assert!(!g.effects.is_empty());
-        // A bullet at the old locked x=8..16 region must not hit pointer x=200.
         g.player_hp = 100;
         g.boss_bullets.push(BossBullet {
             x: 12.0 - midx, y: 80.0 + 1.0 - midy,
             vx: 0.0, vy: 0.0, owner: 1, damage: 10, frame: 0, timer: 4,
         });
         g.update_boss_bullets(&assets);
-        assert_eq!(g.player_hp, 100, "ship hitbox follows pointer, not hardcoded x=8..16");
+        assert_eq!(g.player_hp, 90, "boss bullet hits ship at x 8..16");
+        assert!(g.boss_bullets.is_empty());
+        assert!(!g.effects.is_empty());
+        // A bullet far to the right (x=200) must not hit the fixed-x ship.
+        g.player_hp = 100;
+        g.boss_bullets.push(BossBullet {
+            x: 200.0 - midx, y: 80.0 + 1.0 - midy,
+            vx: 0.0, vy: 0.0, owner: 1, damage: 10, frame: 0, timer: 4,
+        });
+        g.update_boss_bullets(&assets);
+        assert_eq!(g.player_hp, 100, "ship hitbox stays at x 8..16");
         assert_eq!(g.boss_bullets.len(), 1);
     }
 
@@ -4024,6 +4039,7 @@ mod tests {
     fn boss_timers_explosions_and_feedback() {
         let assets = Assets::test_assets();
         let mut g = Game::new(&assets, 0, 5000);
+        g.level_index = 9; // boss 1 follows completed level index 9
         g.debug_start_boss(&assets, 1);
         g.boss_bullets.clear();
         g.boss_hp = 0;
@@ -4081,7 +4097,7 @@ mod tests {
         let mut g2 = Game::new(&assets, 0, 5000);
         g2.debug_start_boss(&assets, 1);
         g2.boss_bullets.clear();
-        g2.boss_player_x = 100.0;
+        g2.boss_player_x = 100.0; // ignored: pointer x is locked to 4
         g2.boss_player_y = 60.0;
         g2.player_hp = 0;
         g2.boss_prev_player_hp = 100;
@@ -4095,7 +4111,7 @@ mod tests {
         assert_eq!(g2.effects.len(), 1);
         let eff = &g2.effects[0];
         assert_eq!(eff.kind, EffectKind::BossExplosion);
-        assert!(eff.x >= 100.0 + 4.0 - 16.0 && eff.x <= 100.0 + 4.0 + 16.0);
+        assert!(eff.x >= 4.0 + 4.0 - 16.0 && eff.x <= 4.0 + 4.0 + 16.0);
         assert!(eff.y >= 60.0 + 8.0 - 16.0 && eff.y <= 60.0 + 8.0 + 16.0);
         let sfx = g2.drain_sfx();
         assert!(sfx.iter().any(|&id| id == 0x22));
@@ -4508,5 +4524,97 @@ mod tests {
         assert_eq!(st2, GameStatus::GameOver);
         assert_eq!(g.lives, -1);
         assert!(!g.death_anim);
+    }
+
+    #[test]
+    fn pickup_handler_score_order_and_dynamic_collect_flags() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        g.breakable = 1;
+        let r = g.racket_full_rect(&assets);
+        let cx = (r.x1 + r.x2) * 0.5;
+        let cy = (r.y1 + r.y2) * 0.5;
+
+        // Interrogation (21) selects spell index 2 (Multiplier) when
+        // (frame >> 2) & 31 == 2. The original scores the pickup after the
+        // handler runs, so the 2 points use the new exponent (2 << 1 = 4).
+        g.frame = 8;
+        g.score = 0;
+        g.highscore = 0;
+        g.score_exp = 0;
+        g.spawn_pickup(&assets, 21, 1, cx, cy - 1.0);
+        let inp = GameInput::default();
+        g.update_pickups(&assets, &inp);
+        assert!(g.pickups.is_empty());
+        assert_eq!(g.score_exp, 1);
+        assert_eq!(g.score, 4, "pickup score uses exponent after spell handler");
+
+        // Original checks the racket death/spawn flags for each pickup in the
+        // loop. A fatal Knife first must prevent collecting an overlapping
+        // second pickup in the same frame.
+        g.score = 0;
+        g.highscore = 0;
+        g.score_exp = 0;
+        g.shields = 0;
+        g.cag_timer = 0;
+        g.death_anim = false;
+        g.racket_spawn_anim = false;
+        g.pickups.clear();
+        g.spawn_pickup(&assets, 1, 1, cx, cy - 1.0);
+        g.spawn_pickup(&assets, 2, 1, cx, cy - 1.0);
+        g.update_pickups(&assets, &inp);
+        assert!(g.death_anim, "fatal Knife starts death animation");
+        assert_eq!(g.pickups.len(), 1, "second pickup stays uncollected");
+        assert_eq!(g.score_exp, 0, "second pickup's spell was not applied");
+        assert_eq!(g.score, 2, "only the Knife pickup scored 2 points");
+    }
+
+    #[test]
+    fn level_60_ends_without_boss6_and_checkpoint6_starts_hidden_boss6() {
+        let assets = Assets::test_assets();
+
+        // Finishing level index 59 (level 60) goes straight to the ending:
+        // FUN_22c54 sets the end flag at counter 60 before boss/horde checks.
+        let mut g = isolated_level(&assets);
+        g.level_index = 59;
+        g.load_level(&assets, 59);
+        g.cells.iter_mut().for_each(|c| { c.btype = 0; c.flags = 0; });
+        g.breakable = 0;
+        g.pickups.clear();
+        g.balls.clear();
+        g.spawn_glued_ball(&assets);
+        g.racket_spawn_anim = false;
+        g.death_anim = false;
+        g.intro_stage = 0;
+        g.intro_enabled = false;
+        let inp = GameInput::default();
+        let st = g.update(&assets, &inp);
+        assert_eq!(st, GameStatus::Victory);
+        assert_eq!(g.phase as i32, Phase::Normal as i32);
+        assert_eq!(g.boss_id, 0, "no boss 6 is scheduled after level 60");
+        assert!(g.generated_code.is_none());
+
+        // Checkpoint group 6 starts hidden boss 6; FUN_22c54 clamps the level
+        // counter 60 to 59 and after boss 6's defeat FUN_00013fec generates
+        // group 5 (59/10), then the final normal level 59 is loaded.
+        let mut h = Game::new_with_lives(&assets, 59, 4, 5000);
+        h.level_index = 58;
+        h.debug_start_boss(&assets, 6);
+        assert_eq!(h.phase as i32, Phase::Boss as i32);
+        assert_eq!(h.boss_id, 6);
+        h.boss_hp = 0;
+        h.boss_prev_boss_hp = h.boss_max_hp;
+        h.boss_prev_player_hp = 100;
+        h.player_hp = 100;
+        h.boss_end_state = 1;
+        h.boss_end_timer = 0.5;
+        h.boss_explode_timer = 1000.0;
+        h.boss_fade = 0.0;
+        let st = h.update_with_dt(&assets, &inp, 100.0);
+        assert_eq!(st, GameStatus::Continue);
+        assert_eq!(h.phase as i32, Phase::Normal as i32);
+        assert_eq!(h.level_index, 59, "boss 6 leads into the final normal level");
+        assert_eq!(h.checkpoint, 5, "13fec computes 59/10 = 5");
+        assert_eq!(h.generated_code.as_deref(), Some("BBDC"));
     }
 }

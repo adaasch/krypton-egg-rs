@@ -917,8 +917,9 @@ fn game_input(raw: &RawInput) -> GameInput {
     }
 }
 
-fn make_game(assets: &Assets, start_level: usize, start_lives: i32, cheat_horde: bool, cheat_boss: bool, highscore: u32) -> Game {
-    let lvl = std::env::var("KE_LEVEL").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(start_level);
+fn make_game(assets: &Assets, start_level: usize, start_lives: i32, cheat_horde: bool, cheat_boss: bool, start_boss6: bool, highscore: u32) -> Game {
+    let env_level_override = std::env::var("KE_LEVEL").ok().and_then(|s| s.parse::<usize>().ok());
+    let lvl = env_level_override.unwrap_or(start_level);
     let mut g = Game::new_with_lives(assets, lvl, start_lives, highscore);
     g.enable_level_intro();
     // load_level queued the racket-spawn sound before the intro was enabled;
@@ -926,6 +927,13 @@ fn make_game(assets: &Assets, start_level: usize, start_lives: i32, cheat_horde:
     let _ = g.drain_sfx();
     g.horde_disabled = cheat_horde;
     g.boss_disabled = cheat_boss;
+    if start_boss6 && env_level_override.is_none() {
+        // Hidden bonus boss reachable from checkpoint-group-6 codes: the
+        // original clamps level counter 60 to 59 and selects boss 6; after
+        // its defeat the normal counter then loads the final level (59).
+        g.level_index = 58;
+        g.debug_start_boss(assets, 6);
+    }
     if let Ok(h) = std::env::var("KE_HORDE") {
         if let Ok(n) = h.parse::<usize>() { g.debug_start_horde(assets, n.max(1)); }
     }
@@ -1243,6 +1251,7 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
         let mut frame: u64 = 0;
         let mut cheat_horde = false;
         let mut cheat_boss = false;
+        let mut start_boss6 = false;
         let mut last_code: Option<String> = None;
         let mut quit = false;
         let mut menu_ball_step: usize = 0;
@@ -1373,14 +1382,17 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                             code_buf.clear();
                             if code == "DADA" {
                                 cheat_horde = true;
+                                start_boss6 = false;
                                 *msg = "Horde attacks disabled.".into();
                                 *msg_timer = 300;
                             } else if code == "D0D0" {
                                 cheat_boss = true;
+                                start_boss6 = false;
                                 *msg = "Final bosses disabled.".into();
                                 *msg_timer = 300;
                             } else if code == "0000" {
                                 cheat_horde = false; cheat_boss = false;
+                                start_boss6 = false;
                                 *msg = "Hordes and bosses enabled.".into();
                                 *msg_timer = 300;
                             } else {
@@ -1391,6 +1403,10 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                                 if let Some((lives, cp)) = decoded {
                                     opts.start_level = (cp * 10).min(59);
                                     opts.start_lives = lives.max(0).min(63);
+                                    // FUN_00022ae8 + FUN_00022c54: checkpoint
+                                    // group 6 starts the hidden bonus boss 6,
+                                    // then the final normal level.
+                                    start_boss6 = cp >= 6;
                                     last_code = Some(format!("{:04X}", parsed.unwrap()));
                                     *msg = "Code accepted.".into();
                                     *msg_timer = 300;
@@ -1398,6 +1414,7 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                                     // FUN_00013ea0 invalid-code path resets (lives=4, level=0)
                                     opts.start_level = 0;
                                     opts.start_lives = 4;
+                                    start_boss6 = false;
                                     *msg = "Code not recognized.".into();
                                     *msg_timer = 300;
                                 }
@@ -1412,7 +1429,8 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                             quit = true;
                         }
                         if raw.p_pressed {
-                            next = Some(Screen::Game(make_game(&assets, opts.start_level, opts.start_lives, cheat_horde, cheat_boss, highs[0].score)));
+                            next = Some(Screen::Game(make_game(&assets, opts.start_level, opts.start_lives, cheat_horde, cheat_boss, start_boss6, highs[0].score)));
+                            start_boss6 = false;
                             audio.play("go");
                         } else if raw.s_pressed {
                             next = Some(Screen::Scores);
@@ -1434,7 +1452,8 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                             } else if !raw.ctrl_down {
                                 match click_idx {
                                     Some(0) => {
-                                        next = Some(Screen::Game(make_game(&assets, opts.start_level, opts.start_lives, cheat_horde, cheat_boss, highs[0].score)));
+                                        next = Some(Screen::Game(make_game(&assets, opts.start_level, opts.start_lives, cheat_horde, cheat_boss, start_boss6, highs[0].score)));
+                                        start_boss6 = false;
                                         audio.play("go");
                                     }
                                     Some(1) => {
@@ -1586,6 +1605,7 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                     for id in game.drain_sfx() { audio.play_sfx(id); }
                     if let Some(code) = game.generated_code.take() {
                         last_code = Some(code.clone());
+                        start_boss6 = false;
                         if let Ok(c) = u16::from_str_radix(&code, 16) {
                             if let Some((lives, cp)) = Game::decode_checkpoint_code(c) {
                                 opts.start_level = (cp * 10).min(59);
