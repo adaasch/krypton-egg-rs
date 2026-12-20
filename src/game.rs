@@ -1599,25 +1599,29 @@ impl Game {
             // flipping the velocity changes which edge is probed next frame.
             let mut skip_rest = false;
             if !b.transpa {
-                let mut pts: [(i32, i32, bool); 4] = [
-                    (left, top, false),      // 0: top-left
-                    (right, top, false),     // 1: top-right
-                    (right, bottom, false),  // 2: bottom-right
-                    (left, bottom, false),   // 3: bottom-left
+                // Corner probe points: flag bit0 = leading in y (top/bottom
+                // edge), bit1 = leading in x (left/right edge).  Order:
+                // 0 TL, 1 TR, 2 BR, 3 BL.  Original FUN_2baf0 builds these
+                // corner flags from the velocity signs.
+                let mut pts: [(i32, i32, u8); 4] = [
+                    (left, top, 0),
+                    (right, top, 0),
+                    (right, bottom, 0),
+                    (left, bottom, 0),
                 ];
                 if b.vy < 0.0 {
-                    pts[0].2 = true;
-                    pts[1].2 = true;
+                    pts[0].2 |= 1;
+                    pts[1].2 |= 1;
                 } else {
-                    pts[2].2 = true;
-                    pts[3].2 = true;
+                    pts[2].2 |= 1;
+                    pts[3].2 |= 1;
                 }
                 if b.vx < 0.0 {
-                    pts[0].2 = true;
-                    pts[3].2 = true;
+                    pts[0].2 |= 2;
+                    pts[3].2 |= 2;
                 } else if b.vx > 0.0 {
-                    pts[1].2 = true;
-                    pts[2].2 = true;
+                    pts[1].2 |= 2;
+                    pts[2].2 |= 2;
                 }
 
                 let mut last_col = -1i32;
@@ -1627,7 +1631,7 @@ impl Game {
                 let mut nonzero_count = 0usize;
 
                 for i in 0..4usize {
-                    if !pts[i].2 {
+                    if pts[i].2 == 0 {
                         results[i] = 0;
                         continue;
                     }
@@ -1660,7 +1664,10 @@ impl Game {
                             b.hit_count = b.hit_count.wrapping_add(1);
                             self.nudge_stuck_ball(&mut b);
                             // FUN_2c6a0 returns 3; FUN_2baf0 jumps straight to
-                            // the queue/draw stage (no bounce, no enemy check).
+                            // the queue/draw stage (skipping the zero-count
+                            // reset and all bounce flips).
+                            results[i] = 3;
+                            nonzero_count += 1;
                             skip_rest = true;
                             break;
                         }
@@ -1694,22 +1701,40 @@ impl Game {
                     }
                 }
 
-                if zero_count >= 2 {
-                    b.hit_count = 0;
-                }
-                if !self.power_active && !skip_rest {
-                    let mut flip_vx = false;
-                    let mut flip_vy = false;
-                    for &r in &results {
-                        match r {
-                            1 => flip_vy = true,
-                            2 => flip_vx = true,
-                            3 if nonzero_count == 1 => flip_vx = true,
-                            _ => {}
-                        }
+                if !skip_rest {
+                    if zero_count >= 2 {
+                        b.hit_count = 0;
                     }
-                    if flip_vx { b.vx = -b.vx; }
-                    if flip_vy { b.vy = -b.vy; }
+                    if !self.power_active {
+                        let mut flip_vx = false;
+                        let mut flip_vy = false;
+                        // Original uses the corner flag (which velocity axes the
+                        // corner leads in) to choose the bounce axis; only a
+                        // flag-3 corner with a single nonzero probe uses the
+                        // FUN_2c6a0 return value (1 = flip vy, otherwise vx).
+                        for i in 0..4usize {
+                            if results[i] == 0 {
+                                continue;
+                            }
+                            match pts[i].2 {
+                                1 => flip_vy = true,
+                                2 => flip_vx = true,
+                                3 => {
+                                    // FUN_2baf0: a flag-3 corner only contributes
+                                    // when it is the sole nonzero probe; then the
+                                    // FUN_2c6a0 return axis decides (1 = vy, 2 = vx).
+                                    // With multiple nonzero probes it contributes
+                                    // no flip (the face probes already set the axis).
+                                    if nonzero_count == 1 {
+                                        if results[i] == 1 { flip_vy = true; } else { flip_vx = true; }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if flip_vx { b.vx = -b.vx; }
+                        if flip_vy { b.vy = -b.vy; }
+                    }
                 }
             }
 
@@ -3886,16 +3911,19 @@ mod tests {
     }
 
     #[test]
-    fn probe_corner_hit_on_vertical_wall_combines_normals() {
+    fn probe_corner_hit_on_vertical_wall_flips_vx_per_corner_flags() {
         let assets = Assets::test_assets();
         let mut g = isolated_level(&assets);
         // Vertical wall column 6 rows 3..=6.
         for row in 3..=6usize { g.cells[row * 18 + 6].btype = 0x9d; }
         // Ball moving up-right; after movement its box is x=107..112,
-        // y=64..69. Top-right probe (112,64) lies on row 5's top boundary
-        // (FUN_2c6a0: dx=0 >= dy=0 -> flip vy), while bottom-right probe
-        // (112,69) is closer to the vertical face (dx=0 < dy=5 -> flip vx),
-        // so both axes flip exactly as the original probe aggregation does.
+        // y=64..69.  Active probes: TL(107,64) empty, TR(112,64) inside the
+        // wall (corner flag 3, returns axis 1), BR(112,69) inside the same
+        // brick (corner flag 2, cached returns axis 2).
+        // FUN_2baf0's flip loop uses the corner flags (not the return axes):
+        // TR has flag 3 with two nonzero probes -> flip vx; BR has flag 2 ->
+        // flip vx.  So only vx negates; vy stays -1 (the old port wrongly
+        // also flipped vy from the TR return value 1).
         g.balls.push(Ball {
             x: 108.0, y: 69.0, vx: 1.0, vy: -1.0,
             size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
@@ -3903,7 +3931,54 @@ mod tests {
         let inp = GameInput::default();
         g.update_balls(&assets, &inp);
         assert_eq!(g.balls[0].vx, -1.0);
-        assert!(g.balls[0].vy != -1.0, "a corner probe against the wall must also flip vy");
+        assert_eq!(g.balls[0].vy, -1.0, "corner flags flip vx only here");
+    }
+
+    #[test]
+    fn single_leading_corner_uses_corner_flag_not_return_axis() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        // Indestructible brick at col 6, row 5: x=112..127, y=64..71.
+        let idx = 5 * 18 + 6;
+        g.cells[idx].btype = 0x9d;
+        // Ball moving up-right; after movement its box is x=126..131,
+        // y=67..72.  Only active probe in a brick is TL(126,67) (corner flag
+        // 1 = leading in y).  FUN_2c6a0 returns 2 there (dx=1 < dy=6, closer
+        // to the vertical side), but the original flip loop uses the flag:
+        // flag 1 -> flip vy only.  The old port used the return value and
+        // flipped vx instead, sending the ball back into the wall.
+        g.balls.push(Ball {
+            x: 127.0, y: 72.0, vx: 1.0, vy: -1.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
+        });
+        let inp = GameInput::default();
+        g.update_balls(&assets, &inp);
+        assert_eq!(g.cells[idx].btype, 0x9d, "indestructible brick stays");
+        assert_eq!(g.balls[0].vx, 1.0, "flag 1 must not flip vx");
+        assert_eq!(g.balls[0].vy, 1.0, "flag 1 flips vy");
+    }
+
+    #[test]
+    fn flat_brick_face_with_two_probes_does_not_flip_horizontal_velocity() {
+        let assets = Assets::test_assets();
+        let mut g = isolated_level(&assets);
+        // Indestructible brick at col 6, row 4: x=112..127, y=56..63.
+        let idx = 4 * 18 + 6;
+        g.cells[idx].btype = 0x9d;
+        // Ball moving up-right; after movement its box is x=116..121,
+        // y=63..68.  TL(116,63) (flag 1) and TR(121,63) (flag 3) both lie on
+        // the brick's bottom row; BR(121,68) is below the brick (empty).
+        // Original FUN_2baf0: TL flips vy; TR with nonzero_count == 2
+        // contributes nothing.  So vx stays +1 (not reversed).
+        g.balls.push(Ball {
+            x: 117.0, y: 68.0, vx: 1.0, vy: -1.0,
+            size: 0, glued: false, glue_dx: 0.0, transpa: false, hit_count: 0, transpa_draw: false,
+        });
+        let inp = GameInput::default();
+        g.update_balls(&assets, &inp);
+        assert_eq!(g.cells[idx].btype, 0x9d, "indestructible brick stays");
+        assert_eq!(g.balls[0].vx, 1.0, "flat face bounce must keep vx");
+        assert_eq!(g.balls[0].vy, 1.0, "flat face bounce flips vy");
     }
 
     #[test]
