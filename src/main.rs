@@ -149,6 +149,7 @@ struct RawInput {
     escape_pressed: bool,
     p_pressed: bool,
     s_pressed: bool,
+    q_pressed: bool,
     f_pressed: bool,
     enter_pressed: bool,
     backspace_pressed: bool,
@@ -432,6 +433,7 @@ fn read_raw(window: &Window, edges: &mut EdgeState, rect: &ContentRect, canvas_h
         escape_pressed: kp(Key::Escape),
         p_pressed: kp(Key::P),
         s_pressed: kp(Key::S),
+        q_pressed: kp(Key::Q),
         f_pressed: kp(Key::F),
         enter_pressed: kp(Key::Enter) || kp(Key::NumPadEnter),
         backspace_pressed: kp(Key::Backspace),
@@ -767,6 +769,10 @@ const OPTION_BOX_Y_OFF: i32 = -12;
 const OPTION_BOX_W: i32 = 20;
 const OPTION_BOX_H: i32 = 15;
 const OPTION_TOGGLE_W: i32 = 56;
+const OPTION_BACK_X: i32 = 112;
+const OPTION_BACK_Y: i32 = 214;
+const OPTION_BACK_W: i32 = 96;
+const OPTION_BACK_H: i32 = 20;
 
 fn draw_option_box(canvas: &mut Canvas, x: i32, y: i32, w: i32, h: i32) {
     canvas.fill_rect(x, y, w, h, 0x000000);
@@ -831,10 +837,11 @@ fn draw_options(canvas: &mut Canvas, assets: &Assets, opts: &Options, selected: 
         }
     }
 
-    let footer = "ESC TO GO BACK";
+    draw_option_box(canvas, OPTION_BACK_X, OPTION_BACK_Y, OPTION_BACK_W, OPTION_BACK_H);
+    let footer = "ESC BACK";
     let fw = measure_line(&assets.menu, render::menu_glyph, cfg, footer);
     draw_text(canvas, &assets.menu, render::menu_glyph, pal, cfg,
-              (W as i32 - fw).max(0) / 2, 228, 0, footer);
+              (W as i32 - fw).max(0) / 2, 229, 0, footer);
 }
 
 fn options_adjust(row: usize, delta: i32, opts: &mut Options, audio: &mut AudioSys, data_dir: &Path) {
@@ -1249,6 +1256,8 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
 
         let mut screen = Screen::Title { t: 0 };
         let mut frame: u64 = 0;
+        let mut game_jingle_level: Option<usize> = None;
+        let mut game_jingle_active = false;
         let mut cheat_horde = false;
         let mut cheat_boss = false;
         let mut start_boss6 = false;
@@ -1327,6 +1336,11 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                 }
             }
 
+            if !matches!(&screen, Screen::Game(_)) {
+                game_jingle_level = None;
+                game_jingle_active = false;
+            }
+
             let mut canvas = Canvas::new(W, canvas_h);
             let mut next: Option<Screen> = None;
 
@@ -1338,7 +1352,7 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                     c.clear(0);
                     c.draw_screen_top(&assets.scr_title);
                     canvas = c;
-                    if *t > 160 || raw.any_key || raw.left_pressed {
+                    if raw.any_key || raw.left_pressed {
                         next = Some(Screen::Menu { code_entry: false, code_buf: String::new(), msg: String::new(), msg_timer: 0 });
                         audio.play("menu");
                     }
@@ -1425,7 +1439,7 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                             }
                         }
                     } else {
-                        if raw.escape_pressed || kp_raw(&raw, b'X') {
+                        if raw.escape_pressed || kp_raw(&raw, b'X') || raw.q_pressed {
                             quit = true;
                         }
                         if raw.p_pressed {
@@ -1566,19 +1580,24 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                                 *selected = i;
                             }
                         }
-                        let ry = OPTION_ROW_Y + *selected as i32 * OPTION_ROW_STEP;
-                        let by = ry + OPTION_BOX_Y_OFF;
                         let in_rect = |x: f32, y: f32, w: f32, h: f32| {
                             cx >= x && cx <= x + w && cy >= y && cy <= y + h
                         };
-                        if *selected < 2 || *selected >= 4 {
-                            if in_rect(OPTION_MINUS_X as f32, by as f32, OPTION_BOX_W as f32, OPTION_BOX_H as f32) {
-                                options_adjust(*selected, -1, &mut opts, &mut audio, &data_dir);
-                            } else if in_rect(OPTION_PLUS_X as f32, by as f32, OPTION_BOX_W as f32, OPTION_BOX_H as f32) {
+                        if in_rect(OPTION_BACK_X as f32, OPTION_BACK_Y as f32, OPTION_BACK_W as f32, OPTION_BACK_H as f32) {
+                            next = Some(Screen::Menu { code_entry: false, code_buf: String::new(), msg: String::new(), msg_timer: 0 });
+                            audio.play("menu");
+                        } else {
+                            let ry = OPTION_ROW_Y + *selected as i32 * OPTION_ROW_STEP;
+                            let by = ry + OPTION_BOX_Y_OFF;
+                            if *selected < 2 || *selected >= 4 {
+                                if in_rect(OPTION_MINUS_X as f32, by as f32, OPTION_BOX_W as f32, OPTION_BOX_H as f32) {
+                                    options_adjust(*selected, -1, &mut opts, &mut audio, &data_dir);
+                                } else if in_rect(OPTION_PLUS_X as f32, by as f32, OPTION_BOX_W as f32, OPTION_BOX_H as f32) {
+                                    options_adjust(*selected, 1, &mut opts, &mut audio, &data_dir);
+                                }
+                            } else if in_rect(OPTION_TOGGLE_X as f32, by as f32, OPTION_TOGGLE_W as f32, OPTION_BOX_H as f32) {
                                 options_adjust(*selected, 1, &mut opts, &mut audio, &data_dir);
                             }
-                        } else if in_rect(OPTION_TOGGLE_X as f32, by as f32, OPTION_TOGGLE_W as f32, OPTION_BOX_H as f32) {
-                            options_adjust(*selected, 1, &mut opts, &mut audio, &data_dir);
                         }
                     }
 
@@ -1596,6 +1615,14 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                     };
                     game_clock = Some(now);
                     game.set_frame_dt_ms(dt_ms);
+                    if raw.q_pressed {
+                        let mut c = Canvas::new(W, 200);
+                        c.clear(0);
+                        game.draw(&mut c, &assets);
+                        canvas = c;
+                        next = Some(Screen::Menu { code_entry: false, code_buf: String::new(), msg: String::new(), msg_timer: 0 });
+                        audio.play("menu");
+                    } else {
                     if raw.s_pressed {
                         let m = audio.muted();
                         audio.set_muted(!m);
@@ -1613,7 +1640,26 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                             }
                         }
                     }
-                    if game.paused { audio.play("pause"); } else { audio.play("go"); }
+                    // Level-start jingle (KE_LVL.DIG, 2 s one-shot) then the
+                    // looping gameplay track (KE_GO.DIG).  Plays whenever a new
+                    // normal level begins (game start or level change).
+                    if game_jingle_level != Some(game.level_index) {
+                        game_jingle_level = Some(game.level_index);
+                        game_jingle_active = true;
+                        audio.play("lvl");
+                    }
+                    if game.paused {
+                        audio.play("pause");
+                    } else if game_jingle_active {
+                        let still_jingle = audio.current_track().as_deref() == Some("lvl")
+                            && !audio.music_finished();
+                        if !still_jingle {
+                            game_jingle_active = false;
+                            audio.play("go");
+                        }
+                    } else {
+                        audio.play("go");
+                    }
                     let mut c = Canvas::new(W, 200);
                     c.clear(0);
                     game.draw(&mut c, &assets);
@@ -1634,6 +1680,7 @@ fn run_game(assets: Assets, mut audio: AudioSys, data_dir: PathBuf, mut highs: V
                             }
                             audio.play("score");
                         }
+                    }
                     }
                 }
                 Screen::Ending { page, timer, score } => {
